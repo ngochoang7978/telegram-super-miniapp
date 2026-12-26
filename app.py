@@ -28,6 +28,18 @@ from core.scanner_engine.bilibili_scanner import scan_channel
 from core.scanner_engine.excel_builder import build_channel_excel
 from core.scanner_engine.translator import translate_channel_content
 from core.tiktok_engine.database import AssistantDatabase
+from core.tiktok_engine.keyword_expander import (
+    expand_topic_keywords,
+    translate_single_keyword,
+)
+from core.tiktok_engine.keyword_store import (
+    add_custom_keywords,
+    delete_custom_keyword,
+    is_cloud_persistence_enabled,
+    list_custom_keywords,
+    push_to_cloud_sync,
+    sync_from_cloud,
+)
 from core.tiktok_engine.planner import (
     ensure_weekly_plan,
     get_active_week_bounds,
@@ -258,6 +270,7 @@ def _get_tiktok_db(cfg: Settings) -> AssistantDatabase:
 async def lifespan(_app: FastAPI):
     cfg = get_settings()
     _get_tiktok_db(cfg)
+    sync_from_cloud(cfg)
     if cfg.telegram_bot_token and cfg.space_url:
         TelegramAPI(cfg.telegram_bot_token).setup_webhook_and_menu(cfg.space_url, cfg.webhook_secret)
     else:
@@ -299,6 +312,15 @@ class PaceRequest(BaseModel):
 
 class SlotStatusRequest(BaseModel):
     status: str
+
+
+class ExpandTopicRequest(BaseModel):
+    seed: str = ""
+    count: int = 8
+
+
+class AddKeywordRequest(BaseModel):
+    text: str
 
 
 # ---------------------------------------------------------------------------
@@ -751,22 +773,172 @@ async def api_tiktok_topics(_uid: Optional[int] = Depends(require_authorized_use
     cfg = get_settings()
     db = _get_tiktok_db(cfg)
     topics = db.list_topics(active_only=True)
+    custom_all = list_custom_keywords(cfg)
+    custom_by_code: Dict[str, List[Dict[str, Any]]] = {}
+    for item in custom_all:
+        tc = str(item.get("topic_code", "")).upper()
+        custom_by_code.setdefault(tc, []).append(item)
+
+    result_topics: List[Dict[str, Any]] = []
+    for t in topics:
+        tc = t.code.upper()
+        seed_kws = db.list_topic_keywords(t.id)
+        merged_kws: List[Dict[str, Any]] = []
+        # Custom permanent keywords first (newest on top)
+        for ck in custom_by_code.get(tc, []):
+            merged_kws.append({
+                "id": str(ck.get("id", "")),
+                "keyword_zh": str(ck.get("keyword_zh", "")),
+                "meaning_vi": str(ck.get("meaning_vi", "")),
+                "question_type": str(ck.get("question_type", "HOW? (Cách làm)")),
+                "source": str(ck.get("source", "AI")),
+                "is_custom": True,
+            })
+        for sk in seed_kws:
+            merged_kws.append({
+                "id": f"seed_{sk.seq_no}",
+                "keyword_zh": sk.keyword_zh,
+                "meaning_vi": sk.meaning_vi,
+                "question_type": sk.question_type,
+                "source": "Kho gốc",
+                "is_custom": False,
+            })
+        result_topics.append({
+            "id": t.id,
+            "code": t.code,
+            "name_vi": t.name_vi,
+            "priority_group": t.priority_group,
+            "stage": t.stage,
+            "description_vi": t.description_vi,
+            "keywords_zh": [k["keyword_zh"] for k in merged_kws[:10]],
+            "keywords": merged_kws,
+            "custom_count": len(custom_by_code.get(tc, [])),
+        })
+
     return {
-        "total": len(topics),
-        "topics": [
+        "total": len(result_topics),
+        "cloud_persistence": is_cloud_persistence_enabled(cfg),
+        "topics": result_topics,
+    }
+
+
+@app.post("/api/tiktok/topics/{topic_code}/expand")
+async def api_expand_topic_keywords(
+    topic_code: str,
+    req: ExpandTopicRequest,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    topic = db.get_topic_by_code(topic_code.strip().upper())
+    if topic is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy chủ đề {topic_code}")
+
+    seed_kws = db.list_topic_keywords(topic.id)
+    custom_kws = list_custom_keywords(cfg, topic.code)
+    existing_zh = [k.keyword_zh for k in seed_kws] + [str(c.get("keyword_zh", "")) for c in custom_kws]
+
+    try:
+        expanded = expand_topic_keywords(
+            cfg=cfg,
+            topic_code=topic.code,
+            topic_name_vi=topic.name_vi,
+            topic_stage=topic.stage,
+            topic_desc_vi=topic.description_vi,
+            existing_zh=existing_zh,
+            seed_input=req.seed,
+            count=req.count,
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    added, snapshot = add_custom_keywords(
+        cfg=cfg,
+        topic_code=topic.code,
+        new_entries=expanded["items"],
+        existing_zh_set=set(existing_zh),
+    )
+    if added and is_cloud_persistence_enabled(cfg):
+        _EXECUTOR.submit(push_to_cloud_sync, cfg, snapshot)
+
+    return {
+        "ok": True,
+        "topic_code": topic.code,
+        "bili_hits": expanded["bili_hits"],
+        "baidu_hits": expanded["baidu_hits"],
+        "added_count": len(added),
+        "cloud_persistence": is_cloud_persistence_enabled(cfg),
+        "added": [
             {
-                "id": t.id,
-                "code": t.code,
-                "name_vi": t.name_vi,
-                "priority_group": t.priority_group,
-                "stage": t.stage,
-                "description_vi": t.description_vi,
-                "keywords_zh": t.keywords_zh[:10],
-                "content_angles": t.content_angles[:3],
+                "id": it["id"],
+                "keyword_zh": it["keyword_zh"],
+                "meaning_vi": it["meaning_vi"],
+                "question_type": it["question_type"],
+                "source": it["source"],
+                "is_custom": True,
             }
-            for t in topics
+            for it in added
         ],
     }
+
+
+@app.post("/api/tiktok/topics/{topic_code}/keywords")
+async def api_add_single_keyword(
+    topic_code: str,
+    req: AddKeywordRequest,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    topic = db.get_topic_by_code(topic_code.strip().upper())
+    if topic is None:
+        raise HTTPException(status_code=404, detail=f"Không tìm thấy chủ đề {topic_code}")
+
+    raw_text = (req.text or "").strip()
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập từ khóa.")
+
+    try:
+        entry = translate_single_keyword(cfg, raw_text, topic.name_vi)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    seed_kws = db.list_topic_keywords(topic.id)
+    existing_zh = {k.keyword_zh for k in seed_kws}
+    added, snapshot = add_custom_keywords(cfg, topic.code, [entry], existing_zh_set=existing_zh)
+    if not added:
+        raise HTTPException(status_code=409, detail="Từ khóa tiếng Trung này đã có trong chủ đề.")
+    if is_cloud_persistence_enabled(cfg):
+        _EXECUTOR.submit(push_to_cloud_sync, cfg, snapshot)
+
+    it = added[0]
+    return {
+        "ok": True,
+        "cloud_persistence": is_cloud_persistence_enabled(cfg),
+        "item": {
+            "id": it["id"],
+            "keyword_zh": it["keyword_zh"],
+            "meaning_vi": it["meaning_vi"],
+            "question_type": it["question_type"],
+            "source": it["source"],
+            "is_custom": True,
+        },
+    }
+
+
+@app.delete("/api/tiktok/topics/{topic_code}/keywords/{kw_id}")
+async def api_delete_custom_keyword(
+    topic_code: str,
+    kw_id: str,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    deleted, snapshot = delete_custom_keyword(cfg, topic_code, kw_id)
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Không tìm thấy từ khóa tùy chỉnh để xóa.")
+    if is_cloud_persistence_enabled(cfg):
+        _EXECUTOR.submit(push_to_cloud_sync, cfg, snapshot)
+    return {"ok": True, "deleted_id": kw_id}
 
 
 # ---------------------------------------------------------------------------

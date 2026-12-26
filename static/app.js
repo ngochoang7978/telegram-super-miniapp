@@ -4,7 +4,7 @@
     tg.ready();
     tg.expand();
     try {
-      tg.setHeaderColor("#FFFFFF");
+      tg.setHeaderColor("#AC121E");
       tg.setBackgroundColor("#F6F4F4");
     } catch (_) {}
   }
@@ -14,9 +14,12 @@
     weekOffset: 0,
     scannedVideos: [],
     topicsLoaded: false,
+    topicsData: [],
+    openTopicCode: null,
+    topicFilter: {},
+    cloudPersistence: false,
   };
 
-  // Solid minimalist SVG icon kit (Image 2 style — zero emojis!)
   const ICONS = {
     check: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-1.2 14.2L6.6 12l1.4-1.4 2.8 2.8 5.4-5.4 1.4 1.4-6.8 6.8z"/></svg>',
     alert: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm1 14h-2v-2h2v2zm0-4h-2V7h2v5z"/></svg>',
@@ -30,6 +33,10 @@
     copy: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M16 2H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zM4 6H3a1 1 0 0 0-1 1v13a2 2 0 0 0 2 2h10a1 1 0 0 0 1-1v-1H5a1 1 0 0 1-1-1V6z"/></svg>',
     link: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M14 3h7v7h-2V6.41l-9.29 9.3-1.42-1.42 9.3-9.29H14V3zM5 5h6v2H7v10h10v-4h2v6H5V5z"/></svg>',
     shield: '<svg class="ic-sm" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/></svg>',
+    chev: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6 1.4-1.4z"/></svg>',
+    spark: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>',
+    plus: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7V4z"/></svg>',
+    trash: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12l-1 14H7L6 7zm3-3h6l1 2H8l1-2z"/></svg>',
   };
 
   function haptic(type = "light") {
@@ -41,14 +48,30 @@
     el.textContent = msg;
     el.classList.remove("hidden");
     clearTimeout(el._timer);
-    el._timer = setTimeout(() => el.classList.add("hidden"), 2600);
+    el._timer = setTimeout(() => el.classList.add("hidden"), 2400);
   }
 
   function esc(str) {
     return String(str || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
   }
 
-  // Auto-retry once on cold-start/502 when Render Free wakes up
+  async function copyText(text) {
+    try {
+      await navigator.clipboard.writeText(text);
+      haptic("light");
+      toast(`Đã copy: ${text}`);
+    } catch (_) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); haptic("light"); toast(`Đã copy: ${text}`); } catch (__) { toast(text); }
+      document.body.removeChild(ta);
+    }
+  }
+
   async function api(path, opts = {}, retry = true) {
     const headers = Object.assign(
       { "Content-Type": "application/json", "X-Telegram-Init-Data": initData },
@@ -57,8 +80,8 @@
     try {
       const res = await fetch(path, Object.assign({}, opts, { headers }));
       if ((res.status === 502 || res.status === 503 || res.status === 504) && retry) {
-        toast("Đang đánh thức server Cloud...");
-        await new Promise((r) => setTimeout(r, 2500));
+        toast("Đang kết nối lại server...");
+        await new Promise((r) => setTimeout(r, 2200));
         return api(path, opts, false);
       }
       const data = await res.json().catch(() => ({}));
@@ -66,8 +89,8 @@
       return data;
     } catch (err) {
       if (retry && String(err.message || "").toLowerCase().includes("fetch")) {
-        toast("Đang kết nối lại server Cloud...");
-        await new Promise((r) => setTimeout(r, 2500));
+        toast("Đang kết nối lại server...");
+        await new Promise((r) => setTimeout(r, 2200));
         return api(path, opts, false);
       }
       throw err;
@@ -88,16 +111,16 @@
   document.getElementById("btn-paste").addEventListener("click", async () => {
     try {
       const txt = await navigator.clipboard.readText();
-      if (txt) { document.getElementById("video-url").value = txt; toast("Đã dán link!"); }
+      if (txt) { document.getElementById("video-url").value = txt; toast("Đã dán!"); }
     } catch (_) {
-      toast("Hãy chạm giữ vào ô nhập để dán link.");
+      toast("Chạm giữ vào ô nhập để dán.");
     }
   });
 
   async function startTranslate(urlOverride = null, forceOverride = null) {
     const urlInput = document.getElementById("video-url");
     const url = (urlOverride !== null ? urlOverride : urlInput.value).trim();
-    if (!url) { toast("Vui lòng dán link video trước."); return; }
+    if (!url) { toast("Vui lòng dán link video."); return; }
     if (urlOverride !== null) urlInput.value = urlOverride;
 
     const force = forceOverride !== null ? forceOverride : document.getElementById("opt-force").checked;
@@ -108,7 +131,7 @@
     haptic("medium");
     btn.disabled = true;
     box.classList.remove("hidden");
-    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang kiểm tra lọc trùng &amp; khởi chạy...</b></div>`;
+    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang xử lý...</b></div>`;
 
     try {
       const resp = await api("/api/translate", {
@@ -119,14 +142,14 @@
       if (resp.status === "duplicate") {
         box.innerHTML = `
           <div class="item-top">
-            <span class="badge badge-warn">${ICONS.alert} ĐÃ TẢI TRƯỚC ĐÓ — BỎ QUA</span>
+            <span class="badge badge-warn">${ICONS.alert} ĐÃ DỊCH TRƯỚC ĐÓ</span>
             <span class="badge badge-red-soft">${esc(resp.platform.toUpperCase())}</span>
           </div>
           <div class="item-title" style="margin:6px 0;">${esc(resp.title_vi)}</div>
-          <div class="item-meta"><span>Mã: <code>${esc(resp.video_id)}</code></span><span>Đã xử lý: ${esc(resp.processed_at)}</span></div>
+          <div class="item-meta"><code>${esc(resp.video_id)}</code><span>${esc(resp.processed_at)}</span></div>
           <div class="item-actions">
             ${resp.download_url ? `<a class="btn btn-primary btn-sm" href="${resp.download_url}" target="_blank">${ICONS.download} Tải file cũ</a>` : ""}
-            <button class="btn btn-outline btn-sm" id="btn-dup-resend">${ICONS.send} Gửi lại Telegram</button>
+            <button class="btn btn-outline btn-sm" id="btn-dup-resend">${ICONS.send} Gửi Telegram</button>
             <button class="btn btn-soft-red btn-sm" id="btn-dup-force">${ICONS.refresh} Dịch lại</button>
           </div>`;
         const btnResend = document.getElementById("btn-dup-resend");
@@ -138,7 +161,7 @@
 
       pollJob(resp.job_id, (job) => {
         if (job.status === "running") {
-          box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><div><b>Đang xử lý...</b><div class="card-sub" style="margin-top:2px;">${esc(job.progress)}</div></div></div>`;
+          box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><div><b>Đang xử lý...</b><div class="card-sub">${esc(job.progress)}</div></div></div>`;
         } else if (job.status === "done") {
           const r = job.result || {};
           box.innerHTML = `
@@ -147,20 +170,19 @@
               <span class="badge badge-red">${esc((r.platform || "").toUpperCase())}</span>
             </div>
             <div class="item-title" style="margin:6px 0;">${esc(r.title_vi)}</div>
-            <div class="item-meta">${r.sent_to_telegram ? "Đã gửi file .docx thẳng vào chat Telegram." : "File .docx báo chí 3 cột 11pt đã sẵn sàng."}</div>
             <div class="item-actions">
-              ${r.download_url ? `<a class="btn btn-primary btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Tải file .docx</a>` : ""}
+              ${r.download_url ? `<a class="btn btn-primary btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
             </div>`;
           btn.disabled = false;
           loadStatus();
           haptic("medium");
         } else if (job.status === "error") {
-          box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI XỬ LÝ</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(job.error)}</div>`;
+          box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(job.error)}</div>`;
           btn.disabled = false;
         }
       });
     } catch (err) {
-      box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI KẾT NỐI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(err.message)}</div>`;
+      box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(err.message)}</div>`;
       btn.disabled = false;
     }
   }
@@ -183,7 +205,7 @@
   document.getElementById("btn-scan").addEventListener("click", async () => {
     const ch = document.getElementById("channel-input").value.trim();
     const maxV = parseInt(document.getElementById("scan-limit").value || "0", 10) || 0;
-    if (!ch) { toast("Vui lòng nhập link kênh Bilibili hoặc UID."); return; }
+    if (!ch) { toast("Nhập link kênh hoặc UID."); return; }
 
     const box = document.getElementById("scan-status-box");
     const resBox = document.getElementById("scan-results-box");
@@ -192,7 +214,7 @@
     btn.disabled = true;
     resBox.classList.add("hidden");
     box.classList.remove("hidden");
-    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang quét kênh Bilibili...</b></div>`;
+    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang quét kênh...</b></div>`;
 
     try {
       const resp = await api("/api/scan", {
@@ -201,24 +223,24 @@
       });
       pollJob(resp.job_id, (job) => {
         if (job.status === "running") {
-          box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><div><b>Đang quét...</b><div class="card-sub" style="margin-top:2px;">${esc(job.progress)}</div></div></div>`;
+          box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><div><b>Đang quét...</b><div class="card-sub">${esc(job.progress)}</div></div></div>`;
         } else if (job.status === "done") {
           const r = job.result || {};
           box.classList.add("hidden");
           resBox.classList.remove("hidden");
-          document.getElementById("scan-channel-title").textContent = `${r.channel_name_vi} (UID ${r.mid})`;
-          document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video${r.sent_to_telegram ? " · Đã gửi Excel về Telegram" : ""}`;
+          document.getElementById("scan-channel-title").textContent = `${r.channel_name_vi} (${r.mid})`;
+          document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video`;
           document.getElementById("scan-xlsx-link").href = r.download_url;
           state.scannedVideos = r.videos || [];
           renderScanList("");
           btn.disabled = false;
         } else if (job.status === "error") {
-          box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI QUÉT KÊNH</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(job.error)}</div>`;
+          box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(job.error)}</div>`;
           btn.disabled = false;
         }
       });
     } catch (err) {
-      box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI KẾT NỐI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(err.message)}</div>`;
+      box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(err.message)}</div>`;
       btn.disabled = false;
     }
   });
@@ -239,10 +261,10 @@
           <code>${esc(v.bvid)}</code>
         </div>
         <div class="item-actions">
-          <button class="btn btn-primary btn-sm" data-trans-url="${esc(v.url)}">${ICONS.play} Dịch video này</button>
-          <a class="btn btn-outline btn-sm" href="${esc(v.url)}" target="_blank">${ICONS.link} Mở Bilibili</a>
+          <button class="btn btn-primary btn-sm" data-trans-url="${esc(v.url)}">${ICONS.play} Dịch</button>
+          <a class="btn btn-outline btn-sm" href="${esc(v.url)}" target="_blank">${ICONS.link} Mở</a>
         </div>
-      </div>`).join("") || `<div class="card">Không có video khớp từ khóa.</div>`;
+      </div>`).join("") || `<div class="card">Không có kết quả.</div>`;
 
     list.querySelectorAll("[data-trans-url]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -252,10 +274,10 @@
     });
   }
 
-  // --- Tab 3: TikTok Assistant Planner ---
+  // --- Tab 3: TikTok Planner & Interactive Topic Library ---
   const STATUS_CYCLE = ["planned", "scripted", "filmed", "published"];
-  const STATUS_LABEL = { planned: "Kế hoạch", scripted: "Đã viết kịch bản", filmed: "Đã quay", published: "Đã đăng", skipped: "Bỏ qua" };
-  const DAY_VI = { 1: "Thứ 2", 2: "Thứ 3", 3: "Thứ 4", 4: "Thứ 5", 5: "Thứ 6", 6: "Thứ 7", 7: "Chủ nhật" };
+  const STATUS_LABEL = { planned: "Kế hoạch", scripted: "Kịch bản", filmed: "Đã quay", published: "Đã đăng", skipped: "Bỏ qua" };
+  const DAY_VI = { 1: "Thứ 2", 2: "Thứ 3", 3: "Thứ 4", 4: "Thứ 5", 5: "Thứ 6", 6: "Thứ 7", 7: "CN" };
 
   async function loadTikTokPlan() {
     try {
@@ -279,12 +301,12 @@
             </div>
             <div class="item-title">[${esc(s.topic_code)}] ${esc(s.topic_name)}</div>
             <div class="item-meta">
-              <span>Giai đoạn: <b>${esc(s.stage)}</b></span>
-              <span>Từ khóa săn: <code>${esc(s.keyword_zh || "—")}</code></span>
+              <span>${esc(s.stage)}</span>
+              ${s.keyword_zh ? `<code>${esc(s.keyword_zh)}</code>` : ""}
             </div>
             <div class="item-actions">
-              <button class="btn btn-soft-red btn-sm" data-cycle-id="${s.id}" data-cur="${esc(s.status)}">${ICONS.refresh} Đổi trạng thái</button>
-              ${s.keyword_zh ? `<button class="btn btn-outline btn-sm" data-copy="${esc(s.keyword_zh)}">${ICONS.copy} Copy từ khóa</button>` : ""}
+              <button class="btn btn-soft-red btn-sm" data-cycle-id="${s.id}" data-cur="${esc(s.status)}">${ICONS.refresh} Trạng thái</button>
+              ${s.keyword_zh ? `<button class="btn btn-outline btn-sm" data-copy="${esc(s.keyword_zh)}">${ICONS.copy} Copy Trung</button>` : ""}
             </div>
           </div>`;
       }).join("");
@@ -295,17 +317,15 @@
           const nextSt = STATUS_CYCLE[(curIdx + 1) % STATUS_CYCLE.length];
           await api(`/api/tiktok/slot/${b.dataset.cycleId}/status`, { method: "POST", body: JSON.stringify({ status: nextSt }) });
           haptic("light");
-          toast(`Đã chuyển sang: ${STATUS_LABEL[nextSt]}`);
+          toast(STATUS_LABEL[nextSt]);
           loadTikTokPlan();
         });
       });
       wrap.querySelectorAll("[data-copy]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          try { await navigator.clipboard.writeText(b.dataset.copy); toast(`Đã copy: ${b.dataset.copy}`); } catch (_) { toast(b.dataset.copy); }
-        });
+        b.addEventListener("click", () => copyText(b.dataset.copy));
       });
     } catch (err) {
-      document.getElementById("tiktok-slots-list").innerHTML = `<div class="card">Lỗi tải lịch: ${esc(err.message)}</div>`;
+      document.getElementById("tiktok-slots-list").innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
     }
   }
 
@@ -317,30 +337,229 @@
     p.addEventListener("click", async () => {
       const pace = Number(p.dataset.pace);
       await api("/api/tiktok/pace", { method: "POST", body: JSON.stringify({ videos_per_day: pace, rebuild_next_week: true }) });
-      toast(`Đã đổi nhịp độ thành ${pace} video/ngày!`);
+      toast(`${pace} video/ngày`);
       loadTikTokPlan();
     });
   });
 
+  // --- Interactive Kho Chủ Đề (Bilingual Chinese/Vietnamese Table + Real Search Expansion) ---
+  async function loadTopics(force = false) {
+    if (state.topicsLoaded && !force) {
+      renderTopics();
+      return;
+    }
+    const list = document.getElementById("tiktok-topics-list");
+    list.innerHTML = `<div class="card" style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang tải kho chủ đề...</b></div>`;
+    try {
+      const data = await api("/api/tiktok/topics");
+      state.topicsData = data.topics || [];
+      state.cloudPersistence = Boolean(data.cloud_persistence);
+      state.topicsLoaded = true;
+      renderTopics();
+    } catch (err) {
+      list.innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderTopics() {
+    const q = (document.getElementById("topics-search").value || "").trim().toLowerCase();
+    const list = document.getElementById("tiktok-topics-list");
+
+    const filtered = state.topicsData.filter((t) => {
+      if (!q) return true;
+      if (t.name_vi.toLowerCase().includes(q) || t.code.toLowerCase().includes(q) || t.stage.toLowerCase().includes(q)) return true;
+      return (t.keywords || []).some((k) => k.keyword_zh.toLowerCase().includes(q) || k.meaning_vi.toLowerCase().includes(q));
+    });
+
+    if (!filtered.length) {
+      list.innerHTML = `<div class="card">Không tìm thấy chủ đề phù hợp.</div>`;
+      return;
+    }
+
+    list.innerHTML = filtered.map((t) => {
+      const isOpen = state.openTopicCode === t.code;
+      const kws = t.keywords || [];
+      const activeFilter = state.topicFilter[t.code] || "all";
+      const customCount = kws.filter((k) => k.is_custom).length;
+
+      let bodyHtml = "";
+      if (isOpen) {
+        const visibleKws = kws.filter((k) => {
+          if (activeFilter === "why") return k.question_type.toUpperCase().startsWith("WHY");
+          if (activeFilter === "how") return !k.question_type.toUpperCase().startsWith("WHY");
+          if (activeFilter === "custom") return k.is_custom;
+          return true;
+        });
+
+        const rowsHtml = visibleKws.map((k) => {
+          const isWhy = k.question_type.toUpperCase().startsWith("WHY");
+          return `
+            <div class="kw-row ${k.is_custom ? "kw-custom" : ""}">
+              <div class="kw-text">
+                <div class="kw-zh">${esc(k.keyword_zh)}</div>
+                <div class="kw-vi">${esc(k.meaning_vi)}</div>
+                <div class="kw-tags">
+                  <span class="kw-tag ${isWhy ? "kw-tag-why" : "kw-tag-how"}">${isWhy ? "WHY?" : "HOW?"}</span>
+                  ${k.is_custom ? `<span class="kw-tag kw-tag-src">${esc(k.source)}</span>` : ""}
+                </div>
+              </div>
+              <div class="kw-btns">
+                <button class="kw-copy-btn" type="button" data-copy-kw="${esc(k.keyword_zh)}">${ICONS.copy}<span>Copy</span></button>
+                ${k.is_custom ? `<button class="kw-del-btn" type="button" data-del-topic="${esc(t.code)}" data-del-id="${esc(k.id)}" aria-label="Xóa">${ICONS.trash}</button>` : ""}
+              </div>
+            </div>`;
+        }).join("") || `<div style="padding:12px;text-align:center;color:var(--hint);font-size:12.5px;">Chưa có từ khóa ở mục này.</div>`;
+
+        bodyHtml = `
+          <div class="topic-body">
+            <div class="kw-expand-box">
+              <input type="text" id="seed-input-${esc(t.code)}" placeholder="Nhập từ khóa (Việt hoặc Trung)..." />
+              <div class="kw-expand-actions">
+                <button class="btn btn-primary btn-sm" type="button" data-expand-topic="${esc(t.code)}">
+                  ${ICONS.spark}<span>Nhận thêm ý tưởng</span>
+                </button>
+                <button class="btn btn-outline btn-sm" type="button" data-add-topic="${esc(t.code)}">
+                  ${ICONS.plus}<span>Lưu từ</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="kw-filter-bar">
+              <button class="kw-filter-btn ${activeFilter === "all" ? "active" : ""}" data-ftopic="${esc(t.code)}" data-fval="all">Tất cả (${kws.length})</button>
+              <button class="kw-filter-btn ${activeFilter === "why" ? "active" : ""}" data-ftopic="${esc(t.code)}" data-fval="why">WHY?</button>
+              <button class="kw-filter-btn ${activeFilter === "how" ? "active" : ""}" data-ftopic="${esc(t.code)}" data-fval="how">HOW?</button>
+              ${customCount ? `<button class="kw-filter-btn ${activeFilter === "custom" ? "active" : ""}" data-ftopic="${esc(t.code)}" data-fval="custom">Mới (${customCount})</button>` : ""}
+            </div>
+
+            <div class="kw-table">${rowsHtml}</div>
+          </div>`;
+      }
+
+      return `
+        <div class="topic-card ${isOpen ? "open" : ""}">
+          <button class="topic-head" type="button" data-toggle-topic="${esc(t.code)}">
+            <div class="topic-head-left">
+              <div class="topic-head-title">[${esc(t.code)}] ${esc(t.name_vi)}</div>
+              <div class="topic-head-badges">
+                <span class="badge badge-red-soft">${esc(t.stage)}</span>
+                <span class="badge badge-muted">${kws.length} câu hỏi</span>
+                ${customCount ? `<span class="badge badge-ok">+${customCount} mới</span>` : ""}
+              </div>
+            </div>
+            <span class="topic-chevron">${ICONS.chev}</span>
+          </button>
+          ${bodyHtml}
+        </div>`;
+    }).join("");
+
+    // Bind topic toggle
+    list.querySelectorAll("[data-toggle-topic]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        haptic("light");
+        const code = btn.dataset.toggleTopic;
+        state.openTopicCode = state.openTopicCode === code ? null : code;
+        renderTopics();
+      });
+    });
+
+    // Bind filter buttons
+    list.querySelectorAll("[data-ftopic]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.topicFilter[btn.dataset.ftopic] = btn.dataset.fval;
+        renderTopics();
+      });
+    });
+
+    // Bind copy buttons
+    list.querySelectorAll("[data-copy-kw]").forEach((btn) => {
+      btn.addEventListener("click", () => copyText(btn.dataset.copyKw));
+    });
+
+    // Bind "Nhận thêm ý tưởng" (Bilibili + Baidu Suggest + Gemini)
+    list.querySelectorAll("[data-expand-topic]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.dataset.expandTopic;
+        const inp = document.getElementById(`seed-input-${code}`);
+        const seed = inp ? inp.value.trim() : "";
+        haptic("medium");
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spinner spinner-white"></span><span>Đang săn từ khóa...</span>`;
+        try {
+          const resp = await api(`/api/tiktok/topics/${encodeURIComponent(code)}/expand`, {
+            method: "POST",
+            body: JSON.stringify({ seed, count: 8 }),
+          });
+          const topic = state.topicsData.find((x) => x.code === code);
+          if (topic && Array.isArray(resp.added) && resp.added.length) {
+            topic.keywords = resp.added.concat(topic.keywords || []);
+            state.topicFilter[code] = "all";
+          }
+          toast(`Đã thêm ${resp.added_count} ý tưởng mới${resp.cloud_persistence ? " (đã lưu Cloud)" : ""}!`);
+          renderTopics();
+        } catch (err) {
+          toast(`Lỗi: ${err.message}`);
+          renderTopics();
+        }
+      });
+    });
+
+    // Bind "Lưu từ" (Add 1 custom keyword + auto translate)
+    list.querySelectorAll("[data-add-topic]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.dataset.addTopic;
+        const inp = document.getElementById(`seed-input-${code}`);
+        const text = inp ? inp.value.trim() : "";
+        if (!text) { toast("Nhập từ khóa trước."); return; }
+        haptic("light");
+        btn.disabled = true;
+        btn.innerHTML = `<span class="spinner"></span>`;
+        try {
+          const resp = await api(`/api/tiktok/topics/${encodeURIComponent(code)}/keywords`, {
+            method: "POST",
+            body: JSON.stringify({ text }),
+          });
+          const topic = state.topicsData.find((x) => x.code === code);
+          if (topic && resp.item) {
+            topic.keywords = [resp.item].concat(topic.keywords || []);
+          }
+          toast("Đã lưu vĩnh viễn!");
+          renderTopics();
+        } catch (err) {
+          toast(`Lỗi: ${err.message}`);
+          renderTopics();
+        }
+      });
+    });
+
+    // Bind delete custom keyword
+    list.querySelectorAll("[data-del-id]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const code = btn.dataset.delTopic;
+        const kwId = btn.dataset.delId;
+        btn.disabled = true;
+        try {
+          await api(`/api/tiktok/topics/${encodeURIComponent(code)}/keywords/${encodeURIComponent(kwId)}`, { method: "DELETE" });
+          const topic = state.topicsData.find((x) => x.code === code);
+          if (topic) topic.keywords = (topic.keywords || []).filter((k) => k.id !== kwId);
+          toast("Đã xóa.");
+          renderTopics();
+        } catch (err) {
+          toast(`Lỗi: ${err.message}`);
+          btn.disabled = false;
+        }
+      });
+    });
+  }
+
+  document.getElementById("topics-search").addEventListener("input", () => renderTopics());
+
   document.querySelectorAll(".subtab").forEach((b) => {
-    b.addEventListener("click", async () => {
+    b.addEventListener("click", () => {
       document.querySelectorAll(".subtab").forEach((x) => x.classList.toggle("active", x === b));
       const isSlots = b.dataset.subtab === "slots";
       document.getElementById("tiktok-slots-list").classList.toggle("hidden", !isSlots);
-      document.getElementById("tiktok-topics-list").classList.toggle("hidden", isSlots);
-      if (!isSlots && !state.topicsLoaded) {
-        const data = await api("/api/tiktok/topics");
-        state.topicsLoaded = true;
-        document.getElementById("tiktok-topics-list").innerHTML = data.topics.map((t) => `
-          <div class="item-card">
-            <div class="item-top">
-              <div class="item-title">[${esc(t.code)}] ${esc(t.name_vi)}</div>
-              <span class="badge badge-red-soft">${esc(t.stage)}</span>
-            </div>
-            <div class="item-meta">${esc(t.priority_group)} · ${esc(t.description_vi)}</div>
-            <div class="pill-wrap">${(t.keywords_zh || []).slice(0, 6).map((kw) => `<span class="badge badge-muted">${esc(kw)}</span>`).join("")}</div>
-          </div>`).join("");
-      }
+      document.getElementById("tiktok-topics-wrap").classList.toggle("hidden", isSlots);
+      if (!isSlots) loadTopics();
     });
   });
 
@@ -348,12 +567,12 @@
   async function loadStatus() {
     try {
       const s = await api("/api/status");
-      document.getElementById("header-status").innerHTML = `<span class="badge badge-red-soft">${s.dedup_total} video</span>`;
+      document.getElementById("header-status").innerHTML = `<span class="badge-header">${s.dedup_total} video</span>`;
       document.getElementById("system-pills").innerHTML = `
-        <span class="badge ${s.gemini_ready ? "badge-ok" : "badge-err"}">${ICONS.shield} Gemini API</span>
-        <span class="badge ${s.groq_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Groq Whisper</span>
-        <span class="badge ${s.bilibili_cookies_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Cookie Bilibili</span>
-        <span class="badge ${s.youtube_cookies_ready ? "badge-ok" : "badge-muted"}">${ICONS.shield} Cookie YouTube</span>`;
+        <span class="badge ${s.gemini_ready ? "badge-ok" : "badge-err"}">${ICONS.shield} Gemini</span>
+        <span class="badge ${s.groq_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Groq</span>
+        <span class="badge ${s.bilibili_cookies_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Bilibili</span>
+        <span class="badge ${s.youtube_cookies_ready ? "badge-ok" : "badge-muted"}">${ICONS.shield} YouTube</span>`;
       const plats = ["bilibili", "douyin", "youtube", "tiktok", "facebook"];
       document.getElementById("platform-stats").innerHTML = plats.map((p) => `
         <div class="stat-tile">
@@ -375,12 +594,12 @@
             <div class="item-title">${esc(it.title_vi)}</div>
             <span class="badge badge-red-soft">${esc(it.platform.toUpperCase())}</span>
           </div>
-          <div class="item-meta"><span>Mã: <code>${esc(it.video_id)}</code></span><span>${esc(it.updated_at)}</span></div>
+          <div class="item-meta"><code>${esc(it.video_id)}</code><span>${esc(it.updated_at)}</span></div>
           <div class="item-actions">
             ${it.download_url ? `<a class="btn btn-primary btn-sm" href="${it.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
-            ${it.has_file ? `<button class="btn btn-outline btn-sm" data-resend-key="${esc(it.cache_key)}">${ICONS.send} Gửi Telegram</button>` : ""}
+            ${it.has_file ? `<button class="btn btn-outline btn-sm" data-resend-key="${esc(it.cache_key)}">${ICONS.send} Telegram</button>` : ""}
           </div>
-        </div>`).join("") || `<div class="card">Chưa có video nào trong kho lọc trùng.</div>`;
+        </div>`).join("") || `<div class="card">Chưa có video nào.</div>`;
       list.querySelectorAll("[data-resend-key]").forEach((b) => {
         b.addEventListener("click", () => resendToTelegram(b.dataset.resendKey));
       });
@@ -393,7 +612,7 @@
     try {
       await api("/api/history/resend", { method: "POST", body: JSON.stringify({ cache_key: cacheKey }) });
       haptic("medium");
-      toast("Đã gửi lại file .docx vào chat Telegram!");
+      toast("Đã gửi vào Telegram!");
     } catch (err) {
       toast(`Lỗi: ${err.message}`);
     }

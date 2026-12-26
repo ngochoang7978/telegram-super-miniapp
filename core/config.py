@@ -54,9 +54,11 @@ class Settings:
     space_url: str = ""  # e.g. https://<user>-<space>.hf.space
     webhook_secret: str = ""
 
-    # Optional Cloud Persistence (Supabase free tier)
+    # Optional Cloud Persistence (Private GitHub Data Repo / Supabase)
     supabase_url: str = ""
     supabase_key: str = ""
+    github_data_token: str = ""
+    github_data_repo: str = ""
 
     # Engine tuning
     max_comments: int = 40
@@ -130,6 +132,8 @@ def get_settings() -> Settings:
         webhook_secret=os.getenv("WEBHOOK_SECRET", "").strip(),
         supabase_url=os.getenv("SUPABASE_URL", "").strip().rstrip("/"),
         supabase_key=os.getenv("SUPABASE_KEY", "").strip(),
+        github_data_token=os.getenv("GITHUB_DATA_TOKEN", "").strip(),
+        github_data_repo=os.getenv("GITHUB_DATA_REPO", "").strip(),
         max_comments=_env_int("MAX_COMMENTS", 40),
         max_videos=_env_int("MAX_VIDEOS", 0),
         timezone_offset_hours=_env_int("TIMEZONE_OFFSET_HOURS", 7),
