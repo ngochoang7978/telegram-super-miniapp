@@ -472,7 +472,10 @@ async def serve_miniapp() -> HTMLResponse:
 
 
 @app.get("/favicon.ico")
-async def favicon() -> HTMLResponse:
+async def favicon():
+    fav = STATIC_DIR / "favicon.png"
+    if fav.exists():
+        return FileResponse(path=str(fav), media_type="image/png")
     return HTMLResponse(status_code=204)
 
 
