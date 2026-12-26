@@ -1,0 +1,127 @@
+"""Excel (.xlsx) builder for Bilibili channel scan results (8 columns, Vietnamese titles)."""
+
+from __future__ import annotations
+
+import math
+import re
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, List, Sequence
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+from .bilibili_scanner import ChannelScanResult
+
+
+VN_TZ = timezone(timedelta(hours=7))
+_ILLEGAL_XML_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+
+
+def _clean_excel_text(text: str) -> str:
+    cleaned = _ILLEGAL_XML_RE.sub("", text or "")
+    if cleaned.startswith("="):
+        cleaned = "\u200b" + cleaned
+    return cleaned
+
+
+def _format_pubdate(ts: int) -> str:
+    if not ts or ts <= 0:
+        return ""
+    return datetime.fromtimestamp(ts, tz=VN_TZ).strftime("%Y-%m-%d %H:%M")
+
+
+def _safe_filename(name: str) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (name or "").strip())
+    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
+    return cleaned[:48] or "channel"
+
+
+def _estimate_row_height(title: str) -> float:
+    title_lines = max(1, math.ceil(len(title) / 52))
+    return min(90.0, max(22.0, title_lines * 16.5 + 6.0))
+
+
+def build_channel_excel(scan: ChannelScanResult, outputs_dir: Path) -> Path:
+    headers: Sequence[str] = [
+        "STT",
+        "Tiêu đề (Tiếng Việt)",
+        "Lượt xem",
+        "Lượt bình luận",
+        "Ngày đăng",
+        "Thời lượng",
+        "BVID",
+        "Link video",
+    ]
+    rows: List[List[Any]] = []
+    for idx, v in enumerate(scan.videos, start=1):
+        rows.append([
+            idx,
+            _clean_excel_text(v.title_vi or v.title_zh),
+            int(v.views or 0),
+            int(v.comments_count or 0),
+            _format_pubdate(v.created),
+            _clean_excel_text(v.duration),
+            _clean_excel_text(v.bvid),
+            v.url,
+        ])
+
+    stamp = datetime.now(tz=VN_TZ).strftime("%Y%m%d_%H%M")
+    safe_name = _safe_filename(scan.channel_name_vi or scan.channel_name or str(scan.mid))
+    out_path = outputs_dir / "scans" / f"Bilibili_{safe_name}_{scan.mid}_{stamp}.xlsx"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Danh sach Video"
+
+    col_widths = [7, 56, 14, 15, 18, 12, 18, 44]
+    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
+    zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
+    base_font = Font(name="Calibri", size=10.5, color="111827")
+    link_font = Font(name="Calibri", size=10.5, color="0563C1", underline="single")
+    thin_side = Side(border_style="thin", color="D9E1EC")
+    cell_border = Border(left=thin_side, right=thin_side, top=thin_side, bottom=thin_side)
+
+    ws.append(list(headers))
+    ws.row_dimensions[1].height = 28
+    for col_idx, width in enumerate(col_widths, start=1):
+        cell = ws.cell(row=1, column=col_idx)
+        cell.fill = header_fill
+        cell.font = header_font
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = cell_border
+        ws.column_dimensions[get_column_letter(col_idx)].width = width
+
+    for idx, row_values in enumerate(rows, start=1):
+        row_num = idx + 1
+        title_vi = str(row_values[1] or "")
+        url = str(row_values[7] or "")
+        ws.append(row_values)
+        is_zebra = (idx % 2 == 0)
+        for col_idx in range(1, len(headers) + 1):
+            c = ws.cell(row=row_num, column=col_idx)
+            c.font = base_font
+            c.border = cell_border
+            if is_zebra:
+                c.fill = zebra_fill
+            if col_idx in (1, 5, 6, 7):
+                c.alignment = Alignment(horizontal="center", vertical="center")
+            elif col_idx in (3, 4):
+                c.alignment = Alignment(horizontal="right", vertical="center")
+                c.number_format = "#,##0"
+            elif col_idx == 2:
+                c.alignment = Alignment(horizontal="left", vertical="center", wrap_text=True)
+            elif col_idx == 8:
+                c.alignment = Alignment(horizontal="left", vertical="center")
+                if url.startswith("http"):
+                    c.hyperlink = url
+                    c.font = link_font
+        ws.row_dimensions[row_num].height = _estimate_row_height(title_vi)
+
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:H{len(rows) + 1}"
+    wb.save(str(out_path))
+    return out_path

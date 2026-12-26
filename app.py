@@ -1,0 +1,888 @@
+"""Unified Telegram Super Bot + Mobile-First Telegram Mini App (FastAPI, Hugging Face Spaces Docker port 7860)."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import html
+import json
+import os
+import re
+import threading
+import time
+import urllib.parse
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from core.config import Settings, get_settings
+from core.scanner_engine.bilibili_scanner import scan_channel
+from core.scanner_engine.excel_builder import build_channel_excel
+from core.scanner_engine.translator import translate_channel_content
+from core.tiktok_engine.database import AssistantDatabase
+from core.tiktok_engine.planner import (
+    ensure_weekly_plan,
+    get_active_week_bounds,
+    local_today,
+)
+from core.translator_engine.dedup_store import (
+    DuplicateRecord,
+    find_duplicate_by_raw_text,
+    find_duplicate_video,
+    get_dedup_stats,
+    load_cache_index,
+)
+from core.translator_engine.pipeline import run_pipeline
+from core.translator_engine.url_router import route_video_input
+
+
+# ---------------------------------------------------------------------------
+# Background Job Store (thread-safe, lightweight)
+# ---------------------------------------------------------------------------
+_JOBS_LOCK = threading.Lock()
+_JOBS: Dict[str, Dict[str, Any]] = {}
+_EXECUTOR = ThreadPoolExecutor(max_workers=3)
+
+_BILI_CHANNEL_RE = re.compile(r"space\.bilibili\.com/(\d+)|^\s*(\d{5,12})\s*$", re.IGNORECASE)
+
+
+def _create_job(kind: str, label: str, user_id: Optional[int] = None) -> str:
+    jid = uuid.uuid4().hex[:12]
+    with _JOBS_LOCK:
+        # Keep memory tidy: drop finished jobs older than 1 hour if > 80 jobs
+        if len(_JOBS) > 80:
+            cutoff = time.time() - 3600
+            stale = [k for k, v in _JOBS.items() if v.get("status") != "running" and v.get("updated_ts", 0) < cutoff]
+            for k in stale[:40]:
+                _JOBS.pop(k, None)
+        _JOBS[jid] = {
+            "job_id": jid,
+            "kind": kind,
+            "label": label,
+            "user_id": user_id,
+            "status": "running",
+            "progress": "Đang khởi tạo...",
+            "created_ts": time.time(),
+            "updated_ts": time.time(),
+            "result": None,
+            "error": None,
+        }
+    return jid
+
+
+def _update_job(jid: str, **fields: Any) -> None:
+    with _JOBS_LOCK:
+        if jid in _JOBS:
+            _JOBS[jid].update(fields)
+            _JOBS[jid]["updated_ts"] = time.time()
+
+
+def _get_job(jid: str) -> Optional[Dict[str, Any]]:
+    with _JOBS_LOCK:
+        j = _JOBS.get(jid)
+        return dict(j) if j else None
+
+
+# ---------------------------------------------------------------------------
+# Lightweight Telegram HTTP Helper (Webhook + Document Sender + Mini App Menu)
+# ---------------------------------------------------------------------------
+class TelegramAPI:
+    def __init__(self, token: str) -> None:
+        self.token = token
+        self.base = f"https://api.telegram.org/bot{token}"
+
+    def _client(self, timeout: float = 30.0) -> httpx.Client:
+        return httpx.Client(timeout=timeout)
+
+    def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+        parse_mode: Optional[str] = "HTML",
+    ) -> Dict[str, Any]:
+        if not self.token or not chat_id:
+            return {}
+        payload: Dict[str, Any] = {
+            "chat_id": chat_id,
+            "text": text,
+            "disable_web_page_preview": True,
+        }
+        if parse_mode:
+            payload["parse_mode"] = parse_mode
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        with self._client() as c:
+            r = c.post(f"{self.base}/sendMessage", json=payload)
+            if r.status_code == 400 and parse_mode:
+                payload.pop("parse_mode", None)
+                payload["text"] = html.unescape(re.sub(r"<[^>]+>", "", text))
+                r = c.post(f"{self.base}/sendMessage", json=payload)
+            return r.json().get("result", {}) if r.status_code == 200 else {}
+
+    def edit_message(self, chat_id: int, message_id: int, text: str) -> None:
+        if not self.token or not chat_id or not message_id:
+            return
+        with self._client() as c:
+            c.post(
+                f"{self.base}/editMessageText",
+                json={
+                    "chat_id": chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "parse_mode": "HTML",
+                    "disable_web_page_preview": True,
+                },
+            )
+
+    def delete_message(self, chat_id: int, message_id: int) -> None:
+        if not self.token or not chat_id or not message_id:
+            return
+        try:
+            with self._client(10.0) as c:
+                c.post(f"{self.base}/deleteMessage", json={"chat_id": chat_id, "message_id": message_id})
+        except Exception:
+            pass
+
+    def send_document(self, chat_id: int, file_path: Path, caption: str = "") -> bool:
+        if not self.token or not chat_id or not file_path.exists():
+            return False
+        data: Dict[str, str] = {"chat_id": str(chat_id)}
+        if caption:
+            data["caption"] = caption[:1000]
+        with self._client(120.0) as c:
+            with file_path.open("rb") as fh:
+                r = c.post(f"{self.base}/sendDocument", data=data, files={"document": (file_path.name, fh)})
+                return r.status_code == 200
+
+    def setup_webhook_and_menu(self, space_url: str, webhook_secret: str = "") -> None:
+        if not self.token or not space_url:
+            return
+        wh_url = f"{space_url}/api/telegram/webhook"
+        wh_payload: Dict[str, Any] = {"url": wh_url, "allowed_updates": ["message"]}
+        if webhook_secret:
+            wh_payload["secret_token"] = webhook_secret
+        try:
+            with self._client(15.0) as c:
+                r1 = c.post(f"{self.base}/setWebhook", json=wh_payload)
+                print(f"[Telegram] setWebhook -> {wh_url} | status={r1.status_code}")
+                r2 = c.post(
+                    f"{self.base}/setChatMenuButton",
+                    json={
+                        "menu_button": {
+                            "type": "web_app",
+                            "text": "Mở Mini App",
+                            "web_app": {"url": f"{space_url}/"},
+                        }
+                    },
+                )
+                print(f"[Telegram] setChatMenuButton (Mini App) -> status={r2.status_code}")
+        except Exception as exc:
+            print(f"[Telegram] Cảnh báo cài đặt Webhook/MenuButton: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Telegram Mini App initData Verification
+# ---------------------------------------------------------------------------
+def verify_telegram_init_data(init_data: str, bot_token: str) -> Optional[Dict[str, Any]]:
+    """Validate Telegram WebApp initData signature using HMAC-SHA256 per official Telegram docs."""
+    if not init_data or not bot_token:
+        return None
+    try:
+        pairs = dict(urllib.parse.parse_qsl(init_data, strict_parsing=True))
+        received_hash = pairs.pop("hash", "")
+        if not received_hash:
+            return None
+        data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(pairs.items()))
+        secret_key = hmac.new(b"WebAppData", bot_token.encode("utf-8"), hashlib.sha256).digest()
+        computed = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(computed, received_hash):
+            return None
+        user_raw = pairs.get("user")
+        return json.loads(user_raw) if user_raw else {}
+    except Exception:
+        return None
+
+
+def require_authorized_user(
+    x_telegram_init_data: str = Header(default="", alias="X-Telegram-Init-Data"),
+) -> Optional[int]:
+    """Authenticate Mini App API requests via Telegram initData (allows local preview when DEV_BYPASS_AUTH=1)."""
+    cfg = get_settings()
+    if os.getenv("DEV_BYPASS_AUTH", "").strip() in {"1", "true", "yes"}:
+        allowed = cfg.allowed_user_id_set
+        return next(iter(allowed), 0)
+
+    if not cfg.telegram_bot_token:
+        return 0
+
+    if x_telegram_init_data:
+        user = verify_telegram_init_data(x_telegram_init_data, cfg.telegram_bot_token)
+        if user is None:
+            raise HTTPException(status_code=401, detail="Xác thực Telegram Mini App không hợp lệ.")
+        uid = int(user.get("id") or 0)
+        if cfg.allowed_user_id_set and uid not in cfg.allowed_user_id_set:
+            raise HTTPException(status_code=403, detail=f"Tài khoản Telegram ({uid}) chưa được cấp quyền.")
+        return uid
+
+    # If allowed_user_ids is set and no initData provided, require opening inside Telegram
+    if cfg.allowed_user_id_set:
+        raise HTTPException(
+            status_code=401,
+            detail="Vui lòng mở ứng dụng này trực tiếp từ nút 'Mở Mini App' bên trong Telegram.",
+        )
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# TikTok Assistant DB helper
+# ---------------------------------------------------------------------------
+def _get_tiktok_db(cfg: Settings) -> AssistantDatabase:
+    db = AssistantDatabase(cfg.sqlite_path)
+    db.initialize()
+    return db
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Lifespan & App Setup
+# ---------------------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    cfg = get_settings()
+    _get_tiktok_db(cfg)
+    if cfg.telegram_bot_token and cfg.space_url:
+        TelegramAPI(cfg.telegram_bot_token).setup_webhook_and_menu(cfg.space_url, cfg.webhook_secret)
+    else:
+        print("[Startup] Running in local/manual mode (chưa cấu hình SPACE_URL hoặc TELEGRAM_BOT_TOKEN).")
+    yield
+
+
+app = FastAPI(title="Telegram Super MiniApp (Bilibili · Douyin · YouTube · TikTok · Facebook)", lifespan=lifespan)
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_DIR.mkdir(parents=True, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+
+# ---------------------------------------------------------------------------
+# Request Schemas
+# ---------------------------------------------------------------------------
+class TranslateRequest(BaseModel):
+    url: str
+    force: bool = False
+    clean_vi: bool = False
+    send_to_telegram: bool = True
+
+
+class ResendRequest(BaseModel):
+    cache_key: str
+
+
+class ScanRequest(BaseModel):
+    channel: str
+    max_videos: int = 0
+    send_to_telegram: bool = True
+
+
+class PaceRequest(BaseModel):
+    videos_per_day: int
+    rebuild_next_week: bool = True
+
+
+class SlotStatusRequest(BaseModel):
+    status: str
+
+
+# ---------------------------------------------------------------------------
+# Background Workers (shared by Mini App & Telegram Webhook)
+# ---------------------------------------------------------------------------
+def _run_translate_job(
+    job_id: str,
+    raw_url: str,
+    force: bool,
+    clean_vi: bool,
+    chat_id: Optional[int],
+    status_msg_id: int = 0,
+) -> None:
+    cfg = get_settings()
+    tg = TelegramAPI(cfg.telegram_bot_token) if (cfg.telegram_bot_token and chat_id) else None
+    try:
+        _update_job(job_id, progress="Đang lấy phụ đề / âm thanh & dịch nội dung 100%...")
+        out = run_pipeline(raw_url, cfg, force=force, clean_vi=clean_vi)
+
+        if out.skipped_duplicate:
+            _update_job(
+                job_id,
+                status="duplicate",
+                progress="Video đã tải trước đó — bỏ qua không tải lại!",
+                result={
+                    "platform": out.platform,
+                    "video_id": out.video_id,
+                    "title_vi": out.title_vi,
+                    "processed_at": out.processed_at,
+                    "download_url": (
+                        f"/api/files/{out.docx_path.parent.name}/{urllib.parse.quote(out.docx_path.name)}"
+                        if out.docx_path and out.docx_path.exists()
+                        else ""
+                    ),
+                },
+            )
+            if tg and chat_id:
+                if status_msg_id:
+                    tg.delete_message(chat_id, status_msg_id)
+                tg.send_message(
+                    chat_id,
+                    "⏭️ <b>Video này đã tải &amp; dịch trước đó — bỏ qua không tải lại!</b>\n"
+                    f"• <b>Nền tảng:</b> {html.escape(out.platform.upper())} (<code>{html.escape(out.video_id)}</code>)\n"
+                    f"• <b>Tiêu đề:</b> {html.escape(out.title_vi[:120])}\n"
+                    f"• <b>Đã xử lý lúc:</b> {html.escape(out.processed_at)}",
+                )
+            return
+
+        sent_tg = False
+        if tg and chat_id and out.docx_path and out.docx_path.exists():
+            sent_tg = tg.send_document(chat_id, out.docx_path)
+            if status_msg_id:
+                tg.delete_message(chat_id, status_msg_id)
+
+        dl_url = (
+            f"/api/files/{out.docx_path.parent.name}/{urllib.parse.quote(out.docx_path.name)}"
+            if out.docx_path and out.docx_path.exists()
+            else ""
+        )
+        _update_job(
+            job_id,
+            status="done",
+            progress="Hoàn tất! Đã xuất file .docx báo chí 3 cột 11pt.",
+            result={
+                "platform": out.platform,
+                "video_id": out.video_id,
+                "title": out.title,
+                "title_vi": out.title_vi,
+                "filename": out.docx_path.name if out.docx_path else "",
+                "download_url": dl_url,
+                "sent_to_telegram": sent_tg,
+            },
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        _update_job(job_id, status="error", progress="Có lỗi xảy ra", error=err_msg)
+        if tg and chat_id:
+            txt = f"❌ <b>Lỗi xử lý video:</b>\n<code>{html.escape(err_msg[:750])}</code>"
+            if status_msg_id:
+                tg.edit_message(chat_id, status_msg_id, txt)
+            else:
+                tg.send_message(chat_id, txt)
+
+
+def _run_scan_job(
+    job_id: str,
+    channel_input: str,
+    max_videos: int,
+    chat_id: Optional[int],
+    status_msg_id: int = 0,
+) -> None:
+    cfg = get_settings()
+    if max_videos > 0:
+        cfg = Settings(**{**cfg.__dict__, "max_videos": max_videos})
+    tg = TelegramAPI(cfg.telegram_bot_token) if (cfg.telegram_bot_token and chat_id) else None
+    try:
+        def _prog(phase: str, done: int, total: int, detail: str) -> None:
+            _update_job(job_id, progress=f"Đang quét {detail}: {done}/{total or '?'} video...")
+
+        _update_job(job_id, progress="Đang lấy danh sách video kênh Bilibili...")
+        scan = scan_channel(channel_input, cfg, progress_cb=_prog)
+        if not scan.videos:
+            raise RuntimeError("Không tìm thấy video nào từ kênh Bilibili này.")
+
+        _update_job(job_id, progress=f"Đang dịch {len(scan.videos)} tiêu đề sang tiếng Việt bằng Gemini...")
+        stats = translate_channel_content(
+            scan,
+            cfg,
+            progress_cb=lambda i, n: _update_job(job_id, progress=f"Đang dịch tiêu đề lượt {i}/{n}..."),
+        )
+        _update_job(job_id, progress="Đang xuất file Excel (.xlsx)...")
+        xlsx_path = build_channel_excel(scan, cfg.outputs_dir)
+
+        sent_tg = False
+        if tg and chat_id:
+            caption = (
+                f"📊 Kênh Bilibili: {scan.channel_name_vi or scan.channel_name} (UID {scan.mid})\n"
+                f"• Tổng số video: {len(scan.videos)} | Gemini: {stats.api_calls} lượt gọi"
+            )
+            sent_tg = tg.send_document(chat_id, xlsx_path, caption=caption)
+            if status_msg_id:
+                tg.delete_message(chat_id, status_msg_id)
+
+        videos_payload = [
+            {
+                "bvid": v.bvid,
+                "title_vi": v.title_vi or v.title_zh,
+                "title_zh": v.title_zh,
+                "views": v.views,
+                "comments": v.comments_count,
+                "duration": v.duration,
+                "url": v.url,
+            }
+            for v in scan.videos[:250]
+        ]
+        _update_job(
+            job_id,
+            status="done",
+            progress=f"Quét xong {len(scan.videos)} video!",
+            result={
+                "mid": scan.mid,
+                "channel_name": scan.channel_name,
+                "channel_name_vi": scan.channel_name_vi or scan.channel_name,
+                "total_videos": len(scan.videos),
+                "filename": xlsx_path.name,
+                "download_url": f"/api/files/scans/{urllib.parse.quote(xlsx_path.name)}",
+                "sent_to_telegram": sent_tg,
+                "videos": videos_payload,
+            },
+        )
+    except Exception as exc:
+        err_msg = str(exc)
+        _update_job(job_id, status="error", progress="Quét kênh thất bại", error=err_msg)
+        if tg and chat_id:
+            txt = f"❌ <b>Lỗi quét kênh Bilibili:</b>\n<code>{html.escape(err_msg[:750])}</code>"
+            if status_msg_id:
+                tg.edit_message(chat_id, status_msg_id, txt)
+            else:
+                tg.send_message(chat_id, txt)
+
+
+# ---------------------------------------------------------------------------
+# Routes: Frontend & Health
+# ---------------------------------------------------------------------------
+@app.get("/", response_class=HTMLResponse)
+async def serve_miniapp() -> HTMLResponse:
+    idx = STATIC_DIR / "index.html"
+    if not idx.exists():
+        return HTMLResponse("<h1>Mini App UI chưa được khởi tạo.</h1>", status_code=404)
+    return HTMLResponse(idx.read_text(encoding="utf-8"))
+
+
+@app.get("/health")
+async def health_check() -> Dict[str, Any]:
+    cfg = get_settings()
+    total, by_plat, _ = get_dedup_stats(cfg)
+    return {
+        "ok": True,
+        "space_url": cfg.space_url,
+        "bot_ready": bool(cfg.telegram_bot_token),
+        "gemini_ready": bool(cfg.gemini_api_key),
+        "groq_ready": bool(cfg.groq_api_key),
+        "bilibili_cookies_ready": cfg.bilibili_cookies_file.exists(),
+        "dedup_total": total,
+        "dedup_by_platform": by_plat,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Routes: Mini App APIs
+# ---------------------------------------------------------------------------
+@app.get("/api/status")
+async def api_status(user_id: Optional[int] = Depends(require_authorized_user)) -> Dict[str, Any]:
+    cfg = get_settings()
+    total, by_plat, latest = get_dedup_stats(cfg)
+    index = load_cache_index(cfg)
+    recent_items = []
+    for rec in latest:
+        recent_items.append({
+            "cache_key": rec.cache_key,
+            "platform": rec.platform,
+            "video_id": rec.video_id,
+            "title_vi": rec.title_vi,
+            "updated_at": rec.updated_at,
+            "has_file": bool(rec.docx_path and rec.docx_path.exists()),
+            "download_url": (
+                f"/api/files/{rec.docx_path.parent.name}/{urllib.parse.quote(rec.docx_path.name)}"
+                if rec.docx_path and rec.docx_path.exists()
+                else ""
+            ),
+        })
+    return {
+        "user_id": user_id,
+        "gemini_ready": bool(cfg.gemini_api_key),
+        "groq_ready": bool(cfg.groq_api_key),
+        "bilibili_cookies_ready": cfg.bilibili_cookies_file.exists(),
+        "youtube_cookies_ready": cfg.youtube_cookies_file.exists(),
+        "dedup_total": total,
+        "dedup_by_platform": by_plat,
+        "recent": recent_items,
+        "all_count": len(index),
+    }
+
+
+@app.get("/api/history")
+async def api_history(
+    q: str = Query(default=""),
+    platform: str = Query(default=""),
+    limit: int = Query(default=40, ge=1, le=200),
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    index = load_cache_index(cfg)
+    ql = q.strip().lower()
+    pl = platform.strip().lower()
+    rows = []
+    for k, v in index.items():
+        if not isinstance(v, dict):
+            continue
+        p_name = str(v.get("platform") or ("bilibili" if k.startswith("BV") else "")).lower()
+        if pl and p_name != pl:
+            continue
+        title_vi = str(v.get("title_vi") or v.get("title") or k)
+        if ql and ql not in title_vi.lower() and ql not in k.lower():
+            continue
+        raw_p = str(v.get("docx_path") or "")
+        dp = Path(raw_p) if raw_p else None
+        exists = bool(dp and dp.exists())
+        rows.append({
+            "cache_key": k,
+            "platform": p_name or "bilibili",
+            "video_id": str(v.get("video_id") or k),
+            "title_vi": title_vi,
+            "updated_at": str(v.get("updated_at") or ""),
+            "has_file": exists,
+            "download_url": f"/api/files/{dp.parent.name}/{urllib.parse.quote(dp.name)}" if exists and dp else "",
+        })
+    rows.sort(key=lambda x: x["updated_at"], reverse=True)
+    return {"total": len(rows), "items": rows[:limit]}
+
+
+@app.post("/api/history/resend")
+async def api_history_resend(
+    req: ResendRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    if not user_id or not cfg.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="Chỉ hỗ trợ gửi lại qua Telegram khi mở từ trong Telegram.")
+    index = load_cache_index(cfg)
+    entry = index.get(req.cache_key)
+    if not isinstance(entry, dict):
+        raise HTTPException(status_code=404, detail="Không tìm thấy video trong kho lưu trữ.")
+    dp = Path(str(entry.get("docx_path") or ""))
+    if not dp.exists():
+        raise HTTPException(status_code=404, detail="File .docx không còn trên máy chủ. Hãy bấm Dịch lại (Force).")
+    ok = TelegramAPI(cfg.telegram_bot_token).send_document(user_id, dp)
+    if not ok:
+        raise HTTPException(status_code=502, detail="Không gửi được file tới Telegram.")
+    return {"ok": True, "filename": dp.name}
+
+
+@app.post("/api/translate")
+async def api_translate(
+    req: TranslateRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    raw_url = (req.url or "").strip()
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="Vui lòng dán link video.")
+
+    # Instant pre-check for duplicate when not forcing
+    if not req.force and not req.clean_vi:
+        dup = find_duplicate_by_raw_text(raw_url, cfg)
+        if dup is None:
+            try:
+                routed = route_video_input(raw_url)
+                dup = find_duplicate_video(raw_url, routed, cfg)
+            except ValueError as err:
+                raise HTTPException(status_code=400, detail=str(err)) from err
+        if dup is not None:
+            return {
+                "status": "duplicate",
+                "platform": dup.platform,
+                "video_id": dup.video_id,
+                "cache_key": dup.cache_key,
+                "title_vi": dup.title_vi,
+                "processed_at": dup.updated_at,
+                "download_url": (
+                    f"/api/files/{dup.docx_path.parent.name}/{urllib.parse.quote(dup.docx_path.name)}"
+                    if dup.docx_path and dup.docx_path.exists()
+                    else ""
+                ),
+            }
+    else:
+        try:
+            route_video_input(raw_url)
+        except ValueError as err:
+            raise HTTPException(status_code=400, detail=str(err)) from err
+
+    jid = _create_job("translate", raw_url[:80], user_id=user_id)
+    target_chat = user_id if (req.send_to_telegram and user_id) else None
+    _EXECUTOR.submit(_run_translate_job, jid, raw_url, req.force, req.clean_vi, target_chat, 0)
+    return {"status": "running", "job_id": jid}
+
+
+@app.post("/api/scan")
+async def api_scan_channel(
+    req: ScanRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    ch = (req.channel or "").strip()
+    if not ch:
+        raise HTTPException(status_code=400, detail="Vui lòng nhập link kênh Bilibili hoặc UID.")
+    jid = _create_job("scan", ch[:80], user_id=user_id)
+    target_chat = user_id if (req.send_to_telegram and user_id) else None
+    _EXECUTOR.submit(_run_scan_job, jid, ch, req.max_videos, target_chat, 0)
+    return {"status": "running", "job_id": jid}
+
+
+@app.get("/api/jobs/{job_id}")
+async def api_get_job(job_id: str, _uid: Optional[int] = Depends(require_authorized_user)) -> Dict[str, Any]:
+    job = _get_job(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Không tìm thấy tiến trình.")
+    return job
+
+
+@app.get("/api/files/{folder}/{filename}")
+async def api_download_file(folder: str, filename: str) -> FileResponse:
+    cfg = get_settings()
+    safe_folder = Path(folder).name
+    safe_name = Path(filename).name
+    target = (cfg.outputs_dir / safe_folder / safe_name).resolve()
+    if not str(target).startswith(str(cfg.outputs_dir.resolve())) or not target.exists():
+        raise HTTPException(status_code=404, detail="Không tìm thấy file.")
+    return FileResponse(str(target), filename=safe_name)
+
+
+# ---------------------------------------------------------------------------
+# Routes: TikTok Assistant Planner & Topics APIs
+# ---------------------------------------------------------------------------
+@app.get("/api/tiktok/plan")
+async def api_tiktok_plan(
+    week_offset: int = Query(default=0, ge=-4, le=8),
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    base_mon, _ = get_active_week_bounds(db, offset_hours=cfg.timezone_offset_hours)
+    from datetime import timedelta
+
+    target_mon = base_mon + timedelta(days=week_offset * 7)
+    plan, slots = ensure_weekly_plan(db, target_mon)
+    pace = int(db.get_config("videos_per_day", "1") or "1")
+    return {
+        "pace": pace,
+        "week_number": plan.week_number,
+        "week_start": plan.week_start_date,
+        "week_end": plan.week_end_date,
+        "total_slots": len(slots),
+        "today": local_today(cfg.timezone_offset_hours).isoformat(),
+        "slots": [
+            {
+                "id": s.id,
+                "date": s.scheduled_date,
+                "weekday": s.day_of_week,
+                "slot_index": s.slot_index,
+                "topic_code": s.topic_code,
+                "topic_name": s.topic_name_vi,
+                "stage": s.topic_stage,
+                "priority_group": s.topic_priority,
+                "keyword_zh": s.keyword_zh,
+                "keyword_vi": s.suggested_angle_vi,
+                "status": s.status,
+            }
+            for s in slots
+        ],
+    }
+
+
+@app.post("/api/tiktok/pace")
+async def api_tiktok_pace(
+    req: PaceRequest,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    pace = max(1, min(5, int(req.videos_per_day)))
+    db = _get_tiktok_db(cfg)
+    db.set_config("videos_per_day", str(pace))
+    if req.rebuild_next_week:
+        from datetime import timedelta
+        from core.tiktok_engine.planner import apply_pace_to_week
+
+        base_mon, _ = get_active_week_bounds(db, offset_hours=cfg.timezone_offset_hours)
+        try:
+            apply_pace_to_week(db, base_mon + timedelta(days=7), pace)
+        except Exception:
+            ensure_weekly_plan(db, base_mon + timedelta(days=7))
+    return {"ok": True, "videos_per_day": pace}
+
+
+@app.post("/api/tiktok/slot/{slot_id}/status")
+async def api_tiktok_slot_status(
+    slot_id: int,
+    req: SlotStatusRequest,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    allowed_st = {"planned", "scripted", "filmed", "published", "skipped"}
+    st = (req.status or "").strip().lower()
+    if st not in allowed_st:
+        raise HTTPException(status_code=400, detail=f"Trạng thái không hợp lệ: {st}")
+    db = _get_tiktok_db(cfg)
+    db.update_slot_status(slot_id, st)
+    return {"ok": True, "slot_id": slot_id, "status": st}
+
+
+@app.get("/api/tiktok/topics")
+async def api_tiktok_topics(_uid: Optional[int] = Depends(require_authorized_user)) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    topics = db.list_topics(active_only=True)
+    return {
+        "total": len(topics),
+        "topics": [
+            {
+                "id": t.id,
+                "code": t.code,
+                "name_vi": t.name_vi,
+                "priority_group": t.priority_group,
+                "stage": t.stage,
+                "description_vi": t.description_vi,
+                "keywords_zh": t.keywords_zh[:10],
+                "content_angles": t.content_angles[:3],
+            }
+            for t in topics
+        ],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Route: Telegram Bot Webhook (Direct Chat + Mini App Launcher)
+# ---------------------------------------------------------------------------
+@app.post("/api/telegram/webhook")
+async def telegram_webhook(request: Request) -> JSONResponse:
+    cfg = get_settings()
+    if cfg.webhook_secret:
+        hdr = request.headers.get("X-Telegram-Bot-Api-Secret-Token", "")
+        if hdr != cfg.webhook_secret:
+            raise HTTPException(status_code=403, detail="Invalid webhook secret")
+
+    update = await request.json()
+    msg = update.get("message")
+    if not isinstance(msg, dict):
+        return JSONResponse({"ok": True})
+
+    sender = msg.get("from") or {}
+    if sender.get("is_bot"):
+        return JSONResponse({"ok": True})
+
+    chat_id = int((msg.get("chat") or {}).get("id") or 0)
+    user_id = int(sender.get("id") or 0)
+    text = str(msg.get("text") or msg.get("caption") or "").strip()
+    if not chat_id or not text:
+        return JSONResponse({"ok": True})
+
+    tg = TelegramAPI(cfg.telegram_bot_token)
+
+    if text.startswith("/id"):
+        tg.send_message(chat_id, f"🆔 Telegram User ID của bạn: <code>{user_id}</code>")
+        return JSONResponse({"ok": True})
+
+    if cfg.allowed_user_id_set and user_id not in cfg.allowed_user_id_set:
+        tg.send_message(chat_id, f"⛔ Bot riêng tư (User ID: <code>{user_id}</code>).")
+        return JSONResponse({"ok": True})
+
+    miniapp_markup = (
+        {
+            "inline_keyboard": [
+                [{"text": "📱 Mở Siêu Ứng Dụng (Mini App)", "web_app": {"url": f"{cfg.space_url}/"}}]
+            ]
+        }
+        if cfg.space_url
+        else None
+    )
+
+    if text.startswith("/start") or text.startswith("/help") or text.startswith("/app"):
+        tg.send_message(
+            chat_id,
+            "🚀 <b>Siêu Bot Nghiên Cứu Video &amp; Trợ Lý TikTok (Cloud 24/7)</b>\n\n"
+            "• <b>Dán link video</b> (Bilibili · Douyin · YouTube · TikTok · Facebook) → lọc trùng tự động &amp; trả file <b>.docx báo chí 3 cột 11pt</b> kèm tóm tắt đầu bài.\n"
+            "• <b>Dán link kênh Bilibili</b> (<code>space.bilibili.com/...</code> hoặc <code>/scan &lt;link&gt;</code>) → quét toàn kênh &amp; trả Excel <b>.xlsx</b>.\n"
+            "• <b>Bấm nút bên dưới</b> để mở giao diện <b>Mini App</b> trên điện thoại (Dịch video · Quét kênh · Lịch quay TikTok · Kho lọc trùng).\n\n"
+            "💡 Lệnh nhanh: <code>/stats</code> · <code>/resend &lt;link&gt;</code> · <code>/force &lt;link&gt;</code>",
+            reply_markup=miniapp_markup,
+        )
+        return JSONResponse({"ok": True})
+
+    if text.startswith("/stats"):
+        total, by_plat, latest = get_dedup_stats(cfg)
+        plat_s = " · ".join(f"{k.upper()}: <b>{v}</b>" for k, v in sorted(by_plat.items())) or "Chưa có"
+        rec_s = "\n".join(f"• [{r.platform.upper()}] {html.escape(r.title_vi[:55])}" for r in latest)
+        tg.send_message(
+            chat_id,
+            f"📊 <b>Kho lọc trùng: {total} video</b>\n{plat_s}\n\n<b>5 video gần nhất:</b>\n{rec_s or '(Trống)'}",
+            reply_markup=miniapp_markup,
+        )
+        return JSONResponse({"ok": True})
+
+    # Channel scan command or direct space.bilibili.com link
+    if text.startswith("/scan") or _BILI_CHANNEL_RE.search(text):
+        ch_input = text[len("/scan") :].strip() if text.startswith("/scan") else text
+        st = tg.send_message(chat_id, "⏳ Đang quét toàn bộ video kênh Bilibili trên Cloud...")
+        jid = _create_job("scan", ch_input[:80], user_id=user_id)
+        _EXECUTOR.submit(_run_scan_job, jid, ch_input, 0, chat_id, int(st.get("message_id") or 0))
+        return JSONResponse({"ok": True})
+
+    # Video translation command (/force, /clean, /resend, or plain link)
+    force = text.startswith("/force")
+    clean_vi = text.startswith("/clean")
+    resend = text.startswith("/resend")
+    clean_text = re.sub(r"^/(?:force|clean|resend)\s*", "", text).strip()
+
+    if not force and not clean_vi:
+        dup = find_duplicate_by_raw_text(clean_text, cfg)
+        if dup is None:
+            try:
+                routed = route_video_input(clean_text)
+                dup = find_duplicate_video(clean_text, routed, cfg)
+            except ValueError as err:
+                tg.send_message(chat_id, f"❓ {html.escape(str(err))}", reply_markup=miniapp_markup)
+                return JSONResponse({"ok": True})
+        if dup is not None:
+            if resend:
+                if dup.docx_path and dup.docx_path.exists():
+                    tg.send_document(chat_id, dup.docx_path)
+                else:
+                    tg.send_message(chat_id, "⚠️ File cũ không còn trên container Cloud. Hãy dùng <code>/force &lt;link&gt;</code>.")
+            else:
+                tg.send_message(
+                    chat_id,
+                    "⏭️ <b>Video này đã tải &amp; dịch trước đó — bỏ qua không tải lại!</b>\n"
+                    f"• <b>Nền tảng:</b> {html.escape(dup.platform.upper())} (<code>{html.escape(dup.video_id)}</code>)\n"
+                    f"• <b>Tiêu đề:</b> {html.escape(dup.title_vi[:120])}\n"
+                    f"• <b>Đã xử lý lúc:</b> {html.escape(dup.updated_at)}\n\n"
+                    "💡 Dùng <code>/resend &lt;link&gt;</code> để lấy lại file cũ hoặc <code>/force &lt;link&gt;</code> để dịch lại.",
+                )
+            return JSONResponse({"ok": True})
+        if resend:
+            tg.send_message(chat_id, "❓ Video này chưa có trong kho. Hãy dán thẳng link để tải mới.")
+            return JSONResponse({"ok": True})
+    else:
+        try:
+            routed = route_video_input(clean_text)
+        except ValueError as err:
+            tg.send_message(chat_id, f"❓ {html.escape(str(err))}")
+            return JSONResponse({"ok": True})
+
+    st = tg.send_message(
+        chat_id,
+        f"⏳ Đang xử lý <b>{html.escape(routed.platform.upper())}</b> (<code>{html.escape(routed.video_id)}</code>)...",
+    )
+    jid = _create_job("translate", clean_text[:80], user_id=user_id)
+    _EXECUTOR.submit(_run_translate_job, jid, clean_text, force, clean_vi, chat_id, int(st.get("message_id") or 0))
+    return JSONResponse({"ok": True})

@@ -1,0 +1,23 @@
+services:
+  - type: web
+    name: video-research-miniapp
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: TELEGRAM_ALLOWED_USER_IDS
+        value: "1751670999"
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: GEMINI_MODEL
+        value: "gemini-3.7-flash"
+      - key: GROQ_API_KEY
+        sync: false
+      - key: GROQ_WHISPER_MODEL
+        value: "whisper-large-v3-turbo"
+      - key: BILIBILI_COOKIES_JSON
+        sync: false
+      - key: WEBHOOK_SECRET
+        generateValue: true

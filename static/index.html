@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Video Research &amp; TikTok Super MiniApp</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">🎬 Siêu Trợ Lý Video</div>
+    <div class="topbar-badges" id="header-status">
+      <span class="badge badge-muted">Cloud 24/7</span>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- TAB 1: DỊCH VIDEO 5 NỀN TẢNG -->
+    <section id="tab-translate" class="tab-panel active">
+      <div class="card">
+        <div class="card-title">Dịch Video Đa Nền Tảng → Word 3 Cột 11pt</div>
+        <p class="card-sub">Hỗ trợ Bilibili · Douyin · YouTube · TikTok · Facebook (tự lọc trùng 3 lớp + tóm tắt đầu bài).</p>
+        <div class="input-group">
+          <textarea id="video-url" rows="3" placeholder="Dán link video hoặc nguyên đoạn chia sẻ từ app..."></textarea>
+        </div>
+        <div class="options-row">
+          <label class="toggle">
+            <input type="checkbox" id="opt-send-tg" checked />
+            <span>Gửi file .docx vào chat Telegram</span>
+          </label>
+          <label class="toggle">
+            <input type="checkbox" id="opt-force" />
+            <span>Bỏ qua lọc trùng (dịch lại từ đầu)</span>
+          </label>
+        </div>
+        <div class="btn-row">
+          <button id="btn-paste" class="btn btn-secondary" type="button">📋 Dán</button>
+          <button id="btn-translate" class="btn btn-primary" type="button">🚀 Dịch &amp; Xuất DOCX</button>
+        </div>
+      </div>
+
+      <div id="translate-status-box" class="card hidden"></div>
+    </section>
+
+    <!-- TAB 2: QUÉT KÊNH BILIBILI -->
+    <section id="tab-scan" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Quét Toàn Kênh Bilibili → Excel (.xlsx)</div>
+        <p class="card-sub">Dán link trang kênh (<code>space.bilibili.com/...</code>) hoặc UID số. Quét xong có thể bấm <b>Dịch</b> ngay từng video!</p>
+        <div class="input-group">
+          <input id="channel-input" type="text" placeholder="Ví dụ: https://space.bilibili.com/123456 hoặc UID..." />
+        </div>
+        <div class="input-row-2">
+          <input id="scan-limit" type="number" min="0" max="500" value="50" placeholder="Giới hạn video (0 = tất cả)" />
+          <button id="btn-scan" class="btn btn-primary" type="button">🔍 Quét Kênh</button>
+        </div>
+        <p class="hint">Mẹo: Để <code>50</code> hoặc <code>100</code> để quét siêu nhanh trên điện thoại, hoặc <code>0</code> để quét toàn bộ kênh.</p>
+      </div>
+
+      <div id="scan-status-box" class="card hidden"></div>
+      <div id="scan-results-box" class="hidden">
+        <div class="card">
+          <div class="scan-header">
+            <div>
+              <div id="scan-channel-title" class="card-title"></div>
+              <div id="scan-channel-meta" class="card-sub"></div>
+            </div>
+            <a id="scan-xlsx-link" class="btn btn-success btn-sm" target="_blank">📊 Tải Excel</a>
+          </div>
+          <input id="scan-filter" type="text" placeholder="🔎 Lọc nhanh theo tiêu đề..." />
+        </div>
+        <div id="scan-video-list" class="list-stack"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: TRỢ LÝ KÊNH TIKTOK -->
+    <section id="tab-tiktok" class="tab-panel">
+      <div class="card">
+        <div class="planner-top">
+          <div>
+            <div class="card-title" id="plan-title">📅 Lịch Quay Tuần</div>
+            <div class="card-sub" id="plan-range">Đang tải lịch...</div>
+          </div>
+          <div class="week-nav">
+            <button id="btn-week-prev" class="btn btn-secondary btn-sm" type="button">◀</button>
+            <button id="btn-week-now" class="btn btn-secondary btn-sm" type="button">Hiện tại</button>
+            <button id="btn-week-next" class="btn btn-secondary btn-sm" type="button">▶</button>
+          </div>
+        </div>
+        <div class="pace-row">
+          <span>Nhịp độ (video/ngày):</span>
+          <div class="pace-pills" id="pace-pills">
+            <button class="pill" data-pace="1">1</button>
+            <button class="pill" data-pace="2">2</button>
+            <button class="pill" data-pace="3">3</button>
+            <button class="pill" data-pace="4">4</button>
+            <button class="pill" data-pace="5">5</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="subtab-row">
+        <button class="subtab active" data-subtab="slots">📆 Lịch theo ngày</button>
+        <button class="subtab" data-subtab="topics">📚 20 Chủ đề &amp; Từ khóa</button>
+      </div>
+
+      <div id="tiktok-slots-list" class="list-stack"></div>
+      <div id="tiktok-topics-list" class="list-stack hidden"></div>
+    </section>
+
+    <!-- TAB 4: KHO LỌC TRÙNG & HỆ THỐNG -->
+    <section id="tab-library" class="tab-panel">
+      <div class="card">
+        <div class="card-title">Trạng Thái Cloud &amp; Kho Lọc Trùng</div>
+        <div id="system-pills" class="pill-wrap"></div>
+        <div id="platform-stats" class="stats-grid"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">Lịch Sử Video Đã Tải (Chống Trùng)</div>
+        <div class="input-row-2">
+          <input id="history-search" type="text" placeholder="🔎 Tìm tiêu đề hoặc mã video..." />
+          <select id="history-platform">
+            <option value="">Tất cả</option>
+            <option value="bilibili">Bilibili</option>
+            <option value="douyin">Douyin</option>
+            <option value="youtube">YouTube</option>
+            <option value="tiktok">TikTok</option>
+            <option value="facebook">Facebook</option>
+          </select>
+        </div>
+      </div>
+      <div id="history-list" class="list-stack"></div>
+    </section>
+  </main>
+
+  <nav class="bottom-nav">
+    <button class="nav-btn active" data-tab="translate">
+      <span class="nav-ico">🎬</span>
+      <span>Dịch Video</span>
+    </button>
+    <button class="nav-btn" data-tab="scan">
+      <span class="nav-ico">📊</span>
+      <span>Quét Kênh</span>
+    </button>
+    <button class="nav-btn" data-tab="tiktok">
+      <span class="nav-ico">📅</span>
+      <span>TikTok</span>
+    </button>
+    <button class="nav-btn" data-tab="library">
+      <span class="nav-ico">🗂️</span>
+      <span>Kho &amp; App</span>
+    </button>
+  </nav>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
