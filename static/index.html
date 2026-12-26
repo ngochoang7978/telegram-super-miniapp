@@ -3,15 +3,23 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <title>Video Research &amp; TikTok Super MiniApp</title>
+  <title>Siêu Trợ Lý Video · Mini App</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=2" />
 </head>
 <body>
   <header class="topbar">
-    <div class="topbar-title">🎬 Siêu Trợ Lý Video</div>
+    <div class="brand">
+      <div class="brand-tile">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H4zm6 4.2 5.6 2.8L10 14.8V9.2z"/></svg>
+      </div>
+      <div>
+        <div class="topbar-title">Siêu Trợ Lý Video</div>
+        <div class="topbar-sub">Bilibili · Douyin · YT · TikTok · FB</div>
+      </div>
+    </div>
     <div class="topbar-badges" id="header-status">
-      <span class="badge badge-muted">Cloud 24/7</span>
+      <span class="badge badge-red-soft">Cloud 24/7</span>
     </div>
   </header>
 
@@ -19,24 +27,40 @@
     <!-- TAB 1: DỊCH VIDEO 5 NỀN TẢNG -->
     <section id="tab-translate" class="tab-panel active">
       <div class="card">
-        <div class="card-title">Dịch Video Đa Nền Tảng → Word 3 Cột 11pt</div>
-        <p class="card-sub">Hỗ trợ Bilibili · Douyin · YouTube · TikTok · Facebook (tự lọc trùng 3 lớp + tóm tắt đầu bài).</p>
-        <div class="input-group">
-          <textarea id="video-url" rows="3" placeholder="Dán link video hoặc nguyên đoạn chia sẻ từ app..."></textarea>
+        <div class="section-head">
+          <div class="icon-tile">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 2a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8.83a2 2 0 0 0-.59-1.42l-4.82-4.82A2 2 0 0 0 13.17 2H6zm7 1.5L18.5 9H14a1 1 0 0 1-1-1V3.5zM8 12h8v1.8H8V12zm0 3.5h8v1.8H8v-1.8zm0-7h3.5v1.8H8V8.5z"/></svg>
+          </div>
+          <div>
+            <div class="card-title">Dịch Video Đa Nền Tảng</div>
+            <p class="card-sub">Xuất Word báo chí 3 cột 11pt kèm tóm tắt đầu bài &amp; lọc trùng tự động.</p>
+          </div>
         </div>
+
+        <div class="input-group">
+          <textarea id="video-url" rows="3" placeholder="Dán link video hoặc đoạn chia sẻ từ Bilibili, Douyin, YouTube, TikTok, Facebook..."></textarea>
+        </div>
+
         <div class="options-row">
           <label class="toggle">
             <input type="checkbox" id="opt-send-tg" checked />
-            <span>Gửi file .docx vào chat Telegram</span>
+            <span>Tự động gửi file .docx vào chat Telegram</span>
           </label>
           <label class="toggle">
             <input type="checkbox" id="opt-force" />
-            <span>Bỏ qua lọc trùng (dịch lại từ đầu)</span>
+            <span>Bỏ qua lọc trùng (tải &amp; dịch lại từ đầu)</span>
           </label>
         </div>
+
         <div class="btn-row">
-          <button id="btn-paste" class="btn btn-secondary" type="button">📋 Dán</button>
-          <button id="btn-translate" class="btn btn-primary" type="button">🚀 Dịch &amp; Xuất DOCX</button>
+          <button id="btn-paste" class="btn btn-outline" type="button">
+            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M16 2H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zM4 6H3a1 1 0 0 0-1 1v13a2 2 0 0 0 2 2h10a1 1 0 0 0 1-1v-1H5a1 1 0 0 1-1-1V6z"/></svg>
+            <span>Dán link</span>
+          </button>
+          <button id="btn-translate" class="btn btn-primary" type="button">
+            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>
+            <span>Dịch &amp; Xuất DOCX</span>
+          </button>
         </div>
       </div>
 
@@ -46,16 +70,27 @@
     <!-- TAB 2: QUÉT KÊNH BILIBILI -->
     <section id="tab-scan" class="tab-panel">
       <div class="card">
-        <div class="card-title">Quét Toàn Kênh Bilibili → Excel (.xlsx)</div>
-        <p class="card-sub">Dán link trang kênh (<code>space.bilibili.com/...</code>) hoặc UID số. Quét xong có thể bấm <b>Dịch</b> ngay từng video!</p>
+        <div class="section-head">
+          <div class="icon-tile">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 20h16v-2H4v2zm1-4h3V9H5v7zm5 0h3V4h-3v12zm5 0h3v-5h-3v5z"/></svg>
+          </div>
+          <div>
+            <div class="card-title">Quét Toàn Kênh Bilibili</div>
+            <p class="card-sub">Xuất Excel tiếng Việt và hỗ trợ bấm dịch 1 chạm ngay trên từng video.</p>
+          </div>
+        </div>
+
         <div class="input-group">
-          <input id="channel-input" type="text" placeholder="Ví dụ: https://space.bilibili.com/123456 hoặc UID..." />
+          <input id="channel-input" type="text" placeholder="Link kênh (space.bilibili.com/...) hoặc UID số..." />
         </div>
         <div class="input-row-2">
-          <input id="scan-limit" type="number" min="0" max="500" value="50" placeholder="Giới hạn video (0 = tất cả)" />
-          <button id="btn-scan" class="btn btn-primary" type="button">🔍 Quét Kênh</button>
+          <input id="scan-limit" type="number" min="0" max="500" value="50" placeholder="Số video (0 = tất cả)" />
+          <button id="btn-scan" class="btn btn-primary" type="button">
+            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.23 4.24 1.42-1.42-4.24-4.23A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/></svg>
+            <span>Quét Kênh</span>
+          </button>
         </div>
-        <p class="hint">Mẹo: Để <code>50</code> hoặc <code>100</code> để quét siêu nhanh trên điện thoại, hoặc <code>0</code> để quét toàn bộ kênh.</p>
+        <p class="hint">Đặt <code>50</code> hoặc <code>100</code> để quét siêu nhanh, hoặc <code>0</code> để quét toàn bộ kênh.</p>
       </div>
 
       <div id="scan-status-box" class="card hidden"></div>
@@ -66,9 +101,12 @@
               <div id="scan-channel-title" class="card-title"></div>
               <div id="scan-channel-meta" class="card-sub"></div>
             </div>
-            <a id="scan-xlsx-link" class="btn btn-success btn-sm" target="_blank">📊 Tải Excel</a>
+            <a id="scan-xlsx-link" class="btn btn-primary btn-sm" target="_blank">
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a1 1 0 0 1 1 1v9.59l2.3-2.3 1.4 1.42-4.7 4.7-4.7-4.7 1.4-1.42 2.3 2.3V4a1 1 0 0 1 1-1zM4 19h16v2H4v-2z"/></svg>
+              <span>Excel</span>
+            </a>
           </div>
-          <input id="scan-filter" type="text" placeholder="🔎 Lọc nhanh theo tiêu đề..." />
+          <input id="scan-filter" type="text" placeholder="Lọc nhanh theo tiêu đề hoặc BVID..." />
         </div>
         <div id="scan-video-list" class="list-stack"></div>
       </div>
@@ -78,14 +116,23 @@
     <section id="tab-tiktok" class="tab-panel">
       <div class="card">
         <div class="planner-top">
-          <div>
-            <div class="card-title" id="plan-title">📅 Lịch Quay Tuần</div>
-            <div class="card-sub" id="plan-range">Đang tải lịch...</div>
+          <div class="section-head" style="margin-bottom:0;">
+            <div class="icon-tile">
+              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 2a1 1 0 0 1 1 1v1h8V3a1 1 0 1 1 2 0v1h1a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h1V3a1 1 0 0 1 1-1zm12 8H5v10h14V10z"/></svg>
+            </div>
+            <div>
+              <div class="card-title" id="plan-title">Lịch Quay Tuần</div>
+              <div class="card-sub" style="margin:0;" id="plan-range">Đang tải lịch...</div>
+            </div>
           </div>
           <div class="week-nav">
-            <button id="btn-week-prev" class="btn btn-secondary btn-sm" type="button">◀</button>
-            <button id="btn-week-now" class="btn btn-secondary btn-sm" type="button">Hiện tại</button>
-            <button id="btn-week-next" class="btn btn-secondary btn-sm" type="button">▶</button>
+            <button id="btn-week-prev" class="btn btn-outline btn-icon" type="button" aria-label="Tuần trước">
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M15.4 5.4 14 4l-8 8 8 8 1.4-1.4L8.8 12l6.6-6.6z"/></svg>
+            </button>
+            <button id="btn-week-now" class="btn btn-outline btn-sm" type="button">Hiện tại</button>
+            <button id="btn-week-next" class="btn btn-outline btn-icon" type="button" aria-label="Tuần sau">
+              <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M8.6 18.6 10 20l8-8-8-8-1.4 1.4L15.2 12l-6.6 6.6z"/></svg>
+            </button>
           </div>
         </div>
         <div class="pace-row">
@@ -101,8 +148,14 @@
       </div>
 
       <div class="subtab-row">
-        <button class="subtab active" data-subtab="slots">📆 Lịch theo ngày</button>
-        <button class="subtab" data-subtab="topics">📚 20 Chủ đề &amp; Từ khóa</button>
+        <button class="subtab active" data-subtab="slots">
+          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M4 5h16v2H4V5zm0 6h16v2H4v-2zm0 6h10v2H4v-2z"/></svg>
+          <span>Lịch theo ngày</span>
+        </button>
+        <button class="subtab" data-subtab="topics">
+          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 2 7l10 5 10-5-10-5zm-8 9.5V16l8 4 8-4v-4.5l-8 4-8-4z"/></svg>
+          <span>20 Chủ đề</span>
+        </button>
       </div>
 
       <div id="tiktok-slots-list" class="list-stack"></div>
@@ -112,15 +165,23 @@
     <!-- TAB 4: KHO LỌC TRÙNG & HỆ THỐNG -->
     <section id="tab-library" class="tab-panel">
       <div class="card">
-        <div class="card-title">Trạng Thái Cloud &amp; Kho Lọc Trùng</div>
+        <div class="section-head">
+          <div class="icon-tile">
+            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3zm-1 14-3.5-3.5 1.4-1.4L11 13.2l4.6-4.6 1.4 1.4L11 16z"/></svg>
+          </div>
+          <div>
+            <div class="card-title">Trạng Thái Cloud &amp; Lọc Trùng</div>
+            <p class="card-sub">Theo dõi kết nối API và thống kê kho video đã dịch.</p>
+          </div>
+        </div>
         <div id="system-pills" class="pill-wrap"></div>
         <div id="platform-stats" class="stats-grid"></div>
       </div>
 
       <div class="card">
-        <div class="card-title">Lịch Sử Video Đã Tải (Chống Trùng)</div>
+        <div class="card-title" style="margin-bottom:8px;">Kho Video Đã Tải (Chống Trùng)</div>
         <div class="input-row-2">
-          <input id="history-search" type="text" placeholder="🔎 Tìm tiêu đề hoặc mã video..." />
+          <input id="history-search" type="text" placeholder="Tìm tiêu đề hoặc mã video..." />
           <select id="history-platform">
             <option value="">Tất cả</option>
             <option value="bilibili">Bilibili</option>
@@ -137,24 +198,32 @@
 
   <nav class="bottom-nav">
     <button class="nav-btn active" data-tab="translate">
-      <span class="nav-ico">🎬</span>
+      <span class="nav-ico-wrap">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H4zm6 4.2 5.6 2.8L10 14.8V9.2z"/></svg>
+      </span>
       <span>Dịch Video</span>
     </button>
     <button class="nav-btn" data-tab="scan">
-      <span class="nav-ico">📊</span>
+      <span class="nav-ico-wrap">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 20h16v-2H4v2zm1-4h3V9H5v7zm5 0h3V4h-3v12zm5 0h3v-5h-3v5z"/></svg>
+      </span>
       <span>Quét Kênh</span>
     </button>
     <button class="nav-btn" data-tab="tiktok">
-      <span class="nav-ico">📅</span>
+      <span class="nav-ico-wrap">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 2a1 1 0 0 1 1 1v1h8V3a1 1 0 1 1 2 0v1h1a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h1V3a1 1 0 0 1 1-1zm12 8H5v10h14V10z"/></svg>
+      </span>
       <span>TikTok</span>
     </button>
     <button class="nav-btn" data-tab="library">
-      <span class="nav-ico">🗂️</span>
+      <span class="nav-ico-wrap">
+        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M3 5a2 2 0 0 1 2-2h4.6a2 2 0 0 1 1.4.59L12.4 5H19a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5z"/></svg>
+      </span>
       <span>Kho &amp; App</span>
     </button>
   </nav>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=2"></script>
 </body>
 </html>

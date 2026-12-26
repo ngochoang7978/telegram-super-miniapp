@@ -461,9 +461,9 @@ def _run_scan_job(
 
 
 # ---------------------------------------------------------------------------
-# Routes: Frontend & Health
+# Routes: Frontend & Health (support both GET and HEAD for UptimeRobot 24/7!)
 # ---------------------------------------------------------------------------
-@app.get("/", response_class=HTMLResponse)
+@app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def serve_miniapp() -> HTMLResponse:
     idx = STATIC_DIR / "index.html"
     if not idx.exists():
@@ -471,7 +471,12 @@ async def serve_miniapp() -> HTMLResponse:
     return HTMLResponse(idx.read_text(encoding="utf-8"))
 
 
-@app.get("/health")
+@app.get("/favicon.ico")
+async def favicon() -> HTMLResponse:
+    return HTMLResponse(status_code=204)
+
+
+@app.api_route("/health", methods=["GET", "HEAD"])
 async def health_check() -> Dict[str, Any]:
     cfg = get_settings()
     total, by_plat, _ = get_dedup_stats(cfg)
@@ -777,112 +782,120 @@ async def telegram_webhook(request: Request) -> JSONResponse:
     if not isinstance(msg, dict):
         return JSONResponse({"ok": True})
 
-    sender = msg.get("from") or {}
-    if sender.get("is_bot"):
-        return JSONResponse({"ok": True})
+    # Run webhook handler in background so Telegram ALWAYS gets instant 200 OK (<50ms) and never drops updates!
+    _EXECUTOR.submit(_process_telegram_message_sync, msg, cfg)
+    return JSONResponse({"ok": True})
 
-    chat_id = int((msg.get("chat") or {}).get("id") or 0)
-    user_id = int(sender.get("id") or 0)
-    text = str(msg.get("text") or msg.get("caption") or "").strip()
-    if not chat_id or not text:
-        return JSONResponse({"ok": True})
 
-    tg = TelegramAPI(cfg.telegram_bot_token)
+def _process_telegram_message_sync(msg: Dict[str, Any], cfg: Settings) -> None:
+    try:
+        sender = msg.get("from") or {}
+        if sender.get("is_bot"):
+            return
 
-    if text.startswith("/id"):
-        tg.send_message(chat_id, f"🆔 Telegram User ID của bạn: <code>{user_id}</code>")
-        return JSONResponse({"ok": True})
+        chat_id = int((msg.get("chat") or {}).get("id") or 0)
+        user_id = int(sender.get("id") or 0)
+        text = str(msg.get("text") or msg.get("caption") or "").strip()
+        if not chat_id or not text:
+            return
 
-    if cfg.allowed_user_id_set and user_id not in cfg.allowed_user_id_set:
-        tg.send_message(chat_id, f"⛔ Bot riêng tư (User ID: <code>{user_id}</code>).")
-        return JSONResponse({"ok": True})
+        tg = TelegramAPI(cfg.telegram_bot_token)
 
-    miniapp_markup = (
-        {
-            "inline_keyboard": [
-                [{"text": "📱 Mở Siêu Ứng Dụng (Mini App)", "web_app": {"url": f"{cfg.space_url}/"}}]
-            ]
-        }
-        if cfg.space_url
-        else None
-    )
+        if text.startswith("/id"):
+            tg.send_message(chat_id, f"🆔 Telegram User ID của bạn: <code>{user_id}</code>")
+            return
 
-    if text.startswith("/start") or text.startswith("/help") or text.startswith("/app"):
-        tg.send_message(
-            chat_id,
-            "🚀 <b>Siêu Bot Nghiên Cứu Video &amp; Trợ Lý TikTok (Cloud 24/7)</b>\n\n"
-            "• <b>Dán link video</b> (Bilibili · Douyin · YouTube · TikTok · Facebook) → lọc trùng tự động &amp; trả file <b>.docx báo chí 3 cột 11pt</b> kèm tóm tắt đầu bài.\n"
-            "• <b>Dán link kênh Bilibili</b> (<code>space.bilibili.com/...</code> hoặc <code>/scan &lt;link&gt;</code>) → quét toàn kênh &amp; trả Excel <b>.xlsx</b>.\n"
-            "• <b>Bấm nút bên dưới</b> để mở giao diện <b>Mini App</b> trên điện thoại (Dịch video · Quét kênh · Lịch quay TikTok · Kho lọc trùng).\n\n"
-            "💡 Lệnh nhanh: <code>/stats</code> · <code>/resend &lt;link&gt;</code> · <code>/force &lt;link&gt;</code>",
-            reply_markup=miniapp_markup,
+        if cfg.allowed_user_id_set and user_id not in cfg.allowed_user_id_set:
+            tg.send_message(chat_id, f"⛔ Bot riêng tư (User ID: <code>{user_id}</code>).")
+            return
+
+        miniapp_markup = (
+            {
+                "inline_keyboard": [
+                    [{"text": "Mở Siêu Ứng Dụng (Mini App)", "web_app": {"url": f"{cfg.space_url}/"}}]
+                ]
+            }
+            if cfg.space_url
+            else None
         )
-        return JSONResponse({"ok": True})
 
-    if text.startswith("/stats"):
-        total, by_plat, latest = get_dedup_stats(cfg)
-        plat_s = " · ".join(f"{k.upper()}: <b>{v}</b>" for k, v in sorted(by_plat.items())) or "Chưa có"
-        rec_s = "\n".join(f"• [{r.platform.upper()}] {html.escape(r.title_vi[:55])}" for r in latest)
-        tg.send_message(
-            chat_id,
-            f"📊 <b>Kho lọc trùng: {total} video</b>\n{plat_s}\n\n<b>5 video gần nhất:</b>\n{rec_s or '(Trống)'}",
-            reply_markup=miniapp_markup,
-        )
-        return JSONResponse({"ok": True})
+        if text.startswith("/start") or text.startswith("/help") or text.startswith("/app"):
+            tg.send_message(
+                chat_id,
+                "<b>Siêu Bot Nghiên Cứu Video &amp; Trợ Lý TikTok (Cloud 24/7)</b>\n\n"
+                "• <b>Dán link video</b> (Bilibili · Douyin · YouTube · TikTok · Facebook) → lọc trùng tự động &amp; trả file <b>.docx báo chí 3 cột 11pt</b> kèm tóm tắt đầu bài.\n"
+                "• <b>Dán link kênh Bilibili</b> (<code>space.bilibili.com/...</code> hoặc <code>/scan &lt;link&gt;</code>) → quét toàn kênh &amp; trả Excel <b>.xlsx</b>.\n"
+                "• <b>Bấm nút bên dưới</b> để mở giao diện <b>Mini App</b> trên điện thoại.\n\n"
+                "Lệnh nhanh: <code>/stats</code> · <code>/resend &lt;link&gt;</code> · <code>/force &lt;link&gt;</code>",
+                reply_markup=miniapp_markup,
+            )
+            return
 
-    # Channel scan command or direct space.bilibili.com link
-    if text.startswith("/scan") or _BILI_CHANNEL_RE.search(text):
-        ch_input = text[len("/scan") :].strip() if text.startswith("/scan") else text
-        st = tg.send_message(chat_id, "⏳ Đang quét toàn bộ video kênh Bilibili trên Cloud...")
-        jid = _create_job("scan", ch_input[:80], user_id=user_id)
-        _EXECUTOR.submit(_run_scan_job, jid, ch_input, 0, chat_id, int(st.get("message_id") or 0))
-        return JSONResponse({"ok": True})
+        if text.startswith("/stats"):
+            total, by_plat, latest = get_dedup_stats(cfg)
+            plat_s = " · ".join(f"{k.upper()}: <b>{v}</b>" for k, v in sorted(by_plat.items())) or "Chưa có"
+            rec_s = "\n".join(f"• [{r.platform.upper()}] {html.escape(r.title_vi[:55])}" for r in latest)
+            tg.send_message(
+                chat_id,
+                f"<b>Kho lọc trùng: {total} video</b>\n{plat_s}\n\n<b>5 video gần nhất:</b>\n{rec_s or '(Trống)'}",
+                reply_markup=miniapp_markup,
+            )
+            return
 
-    # Video translation command (/force, /clean, /resend, or plain link)
-    force = text.startswith("/force")
-    clean_vi = text.startswith("/clean")
-    resend = text.startswith("/resend")
-    clean_text = re.sub(r"^/(?:force|clean|resend)\s*", "", text).strip()
+        # Channel scan command or direct space.bilibili.com link
+        if text.startswith("/scan") or _BILI_CHANNEL_RE.search(text):
+            ch_input = text[len("/scan") :].strip() if text.startswith("/scan") else text
+            st = tg.send_message(chat_id, "⏳ Đang quét toàn bộ video kênh Bilibili trên Cloud...")
+            jid = _create_job("scan", ch_input[:80], user_id=user_id)
+            _run_scan_job(jid, ch_input, 0, chat_id, int(st.get("message_id") or 0))
+            return
 
-    if not force and not clean_vi:
-        dup = find_duplicate_by_raw_text(clean_text, cfg)
-        if dup is None:
+        # Video translation command (/force, /clean, /resend, or plain link)
+        force = text.startswith("/force")
+        clean_vi = text.startswith("/clean")
+        resend = text.startswith("/resend")
+        clean_text = re.sub(r"^/(?:force|clean|resend)\s*", "", text).strip()
+
+        if not force and not clean_vi:
+            dup = find_duplicate_by_raw_text(clean_text, cfg)
+            if dup is None:
+                try:
+                    routed = route_video_input(clean_text)
+                    dup = find_duplicate_video(clean_text, routed, cfg)
+                except ValueError as err:
+                    tg.send_message(chat_id, f"❓ {html.escape(str(err))}", reply_markup=miniapp_markup)
+                    return
+            if dup is not None:
+                if resend:
+                    if dup.docx_path and dup.docx_path.exists():
+                        tg.send_document(chat_id, dup.docx_path)
+                    else:
+                        tg.send_message(chat_id, "⚠️ File cũ không còn trên container Cloud. Hãy dùng <code>/force &lt;link&gt;</code>.")
+                else:
+                    tg.send_message(
+                        chat_id,
+                        "⏭️ <b>Video này đã tải &amp; dịch trước đó — bỏ qua không tải lại!</b>\n"
+                        f"• <b>Nền tảng:</b> {html.escape(dup.platform.upper())} (<code>{html.escape(dup.video_id)}</code>)\n"
+                        f"• <b>Tiêu đề:</b> {html.escape(dup.title_vi[:120])}\n"
+                        f"• <b>Đã xử lý lúc:</b> {html.escape(dup.updated_at)}\n\n"
+                        "Dùng <code>/resend &lt;link&gt;</code> để lấy lại file cũ hoặc <code>/force &lt;link&gt;</code> để dịch lại.",
+                    )
+                return
+            if resend:
+                tg.send_message(chat_id, "❓ Video này chưa có trong kho. Hãy dán thẳng link để tải mới.")
+                return
+        else:
             try:
                 routed = route_video_input(clean_text)
-                dup = find_duplicate_video(clean_text, routed, cfg)
             except ValueError as err:
-                tg.send_message(chat_id, f"❓ {html.escape(str(err))}", reply_markup=miniapp_markup)
-                return JSONResponse({"ok": True})
-        if dup is not None:
-            if resend:
-                if dup.docx_path and dup.docx_path.exists():
-                    tg.send_document(chat_id, dup.docx_path)
-                else:
-                    tg.send_message(chat_id, "⚠️ File cũ không còn trên container Cloud. Hãy dùng <code>/force &lt;link&gt;</code>.")
-            else:
-                tg.send_message(
-                    chat_id,
-                    "⏭️ <b>Video này đã tải &amp; dịch trước đó — bỏ qua không tải lại!</b>\n"
-                    f"• <b>Nền tảng:</b> {html.escape(dup.platform.upper())} (<code>{html.escape(dup.video_id)}</code>)\n"
-                    f"• <b>Tiêu đề:</b> {html.escape(dup.title_vi[:120])}\n"
-                    f"• <b>Đã xử lý lúc:</b> {html.escape(dup.updated_at)}\n\n"
-                    "💡 Dùng <code>/resend &lt;link&gt;</code> để lấy lại file cũ hoặc <code>/force &lt;link&gt;</code> để dịch lại.",
-                )
-            return JSONResponse({"ok": True})
-        if resend:
-            tg.send_message(chat_id, "❓ Video này chưa có trong kho. Hãy dán thẳng link để tải mới.")
-            return JSONResponse({"ok": True})
-    else:
-        try:
-            routed = route_video_input(clean_text)
-        except ValueError as err:
-            tg.send_message(chat_id, f"❓ {html.escape(str(err))}")
-            return JSONResponse({"ok": True})
+                tg.send_message(chat_id, f"❓ {html.escape(str(err))}")
+                return
 
-    st = tg.send_message(
-        chat_id,
-        f"⏳ Đang xử lý <b>{html.escape(routed.platform.upper())}</b> (<code>{html.escape(routed.video_id)}</code>)...",
-    )
-    jid = _create_job("translate", clean_text[:80], user_id=user_id)
-    _EXECUTOR.submit(_run_translate_job, jid, clean_text, force, clean_vi, chat_id, int(st.get("message_id") or 0))
-    return JSONResponse({"ok": True})
+        st = tg.send_message(
+            chat_id,
+            f"⏳ Đang xử lý <b>{html.escape(routed.platform.upper())}</b> (<code>{html.escape(routed.video_id)}</code>)...",
+        )
+        jid = _create_job("translate", clean_text[:80], user_id=user_id)
+        _run_translate_job(jid, clean_text, force, clean_vi, chat_id, int(st.get("message_id") or 0))
+    except Exception as exc:
+        print(f"[Webhook Error] {exc}")
