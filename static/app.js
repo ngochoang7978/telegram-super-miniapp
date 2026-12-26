@@ -108,15 +108,56 @@
   }
   document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
-  // --- Tab 1: Translate Video ---
+  // --- Tab 3: Translate Video (1-tap Telegram native clipboard paste + post-translate Send Telegram) ---
+  function applyPastedLink(txt) {
+    const clean = String(txt || "").trim();
+    if (!clean) { toast("Bộ nhớ tạm đang trống."); return; }
+    const el = document.getElementById("video-url");
+    el.value = clean;
+    haptic("light");
+    toast("Đã dán link!");
+  }
+
   document.getElementById("btn-paste").addEventListener("click", async () => {
+    // 1. Official Telegram Mini App native clipboard API (instant 1-tap paste on mobile!)
+    if (tg && typeof tg.readTextFromClipboard === "function") {
+      try {
+        tg.readTextFromClipboard((txt) => {
+          if (txt && String(txt).trim()) {
+            applyPastedLink(txt);
+          } else if (navigator.clipboard && navigator.clipboard.readText) {
+            navigator.clipboard.readText().then(applyPastedLink).catch(() => toast("Bộ nhớ tạm đang trống."));
+          } else {
+            toast("Bộ nhớ tạm đang trống.");
+          }
+        });
+        return;
+      } catch (_) {}
+    }
+    // 2. Standard browser clipboard fallback
     try {
       const txt = await navigator.clipboard.readText();
-      if (txt) { document.getElementById("video-url").value = txt; toast("Đã dán!"); }
+      applyPastedLink(txt);
     } catch (_) {
-      toast("Chạm giữ vào ô nhập để dán.");
+      const el = document.getElementById("video-url");
+      el.focus();
+      toast("Hãy bấm dán vào ô đang chọn.");
     }
   });
+
+  async function sendFileToTelegram(folder, filename, btnEl = null) {
+    if (!folder || !filename) { toast("Không tìm thấy file để gửi."); return; }
+    if (btnEl) btnEl.disabled = true;
+    try {
+      await api("/api/files/send", { method: "POST", body: JSON.stringify({ folder, filename }) });
+      haptic("medium");
+      toast("Đã gửi file .docx vào Telegram!");
+    } catch (err) {
+      toast(`Lỗi: ${err.message}`);
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
 
   async function startTranslate(urlOverride = null, forceOverride = null) {
     const urlInput = document.getElementById("video-url");
@@ -173,7 +214,10 @@
             <div class="item-title" style="margin:6px 0;">${esc(r.title_vi)}</div>
             <div class="item-actions">
               ${r.download_url ? `<a class="btn btn-primary btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
+              ${r.folder && r.filename ? `<button class="btn btn-outline btn-sm" id="btn-done-send-tg" type="button">${ICONS.send} Gửi Telegram</button>` : ""}
             </div>`;
+          const sendBtn = document.getElementById("btn-done-send-tg");
+          if (sendBtn) sendBtn.onclick = () => sendFileToTelegram(r.folder, r.filename, sendBtn);
           btn.disabled = false;
           loadStatus();
           haptic("medium");
@@ -236,9 +280,10 @@
     box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang quét kênh...</b></div>`;
 
     try {
+      const doTranslate = document.getElementById("opt-scan-translate").checked;
       const resp = await api("/api/scan", {
         method: "POST",
-        body: JSON.stringify({ channel: ch, platform: state.scanPlatform, max_videos: maxV, send_to_telegram: true }),
+        body: JSON.stringify({ channel: ch, platform: state.scanPlatform, max_videos: maxV, translate: doTranslate, send_to_telegram: true }),
       });
       pollJob(resp.job_id, (job) => {
         if (job.status === "running") {
@@ -642,4 +687,5 @@
   document.getElementById("history-platform").addEventListener("change", () => loadHistory());
 
   loadStatus();
+  loadTikTokPlan();
 })();

@@ -15,11 +15,11 @@ from ..config import PROJECT_ROOT, Settings
 
 
 DEFAULT_FALLBACK_MODELS = [
-    "gemini-3.5-flash",
-    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-3.7-flash",
-    "gemini-3.8-flash",
 ]
 
 MAX_CHARS_PER_CALL = 42000
@@ -64,8 +64,9 @@ def _set_cooldown(model_name: str, seconds: float) -> None:
 
 def _candidate_models(primary: str) -> List[str]:
     cd = _load_cooldowns()
+    # Prioritize ultra-fast Flash-Lite models for short title batch translation!
     ordered: List[str] = []
-    for m in [primary] + DEFAULT_FALLBACK_MODELS:
+    for m in DEFAULT_FALLBACK_MODELS + [primary]:
         m = (m or "").strip()
         if m and m not in ordered:
             ordered.append(m)

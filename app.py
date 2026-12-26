@@ -303,7 +303,13 @@ class ScanRequest(BaseModel):
     channel: str
     platform: str = "auto"
     max_videos: int = 0
+    translate: bool = True
     send_to_telegram: bool = True
+
+
+class SendFileRequest(BaseModel):
+    folder: str
+    filename: str
 
 
 class PaceRequest(BaseModel):
@@ -384,12 +390,13 @@ def _run_translate_job(
         _update_job(
             job_id,
             status="done",
-            progress="Hoàn tất! Đã xuất file .docx báo chí 3 cột 11pt.",
+            progress="Hoàn tất!",
             result={
                 "platform": out.platform,
                 "video_id": out.video_id,
                 "title": out.title,
                 "title_vi": out.title_vi,
+                "folder": out.docx_path.parent.name if out.docx_path else "",
                 "filename": out.docx_path.name if out.docx_path else "",
                 "download_url": dl_url,
                 "sent_to_telegram": sent_tg,
@@ -413,6 +420,7 @@ def _run_scan_job(
     chat_id: Optional[int],
     status_msg_id: int = 0,
     platform_hint: str = "auto",
+    do_translate: bool = True,
 ) -> None:
     cfg = get_settings()
     if max_videos > 0:
@@ -430,27 +438,25 @@ def _run_scan_job(
         plat_labels = {"bilibili": "Bilibili", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
         plat_label = plat_labels.get(scan.platform, scan.platform.upper())
 
-        _update_job(job_id, progress=f"Đang dịch {len(scan.videos)} tiêu đề ({plat_label})...")
-        stats = translate_channel_content(
-            scan,
-            cfg,
-            progress_cb=lambda i, n: _update_job(job_id, progress=f"Đang dịch tiêu đề lượt {i}/{n}..."),
-        )
+        api_calls = 0
+        if do_translate:
+            _update_job(job_id, progress=f"Đang dịch nhanh {len(scan.videos)} tiêu đề ({plat_label})...")
+            stats = translate_channel_content(
+                scan,
+                cfg,
+                progress_cb=lambda i, n: _update_job(job_id, progress=f"Đang dịch tiêu đề lượt {i}/{n}..."),
+            )
+            api_calls = stats.api_calls
+        else:
+            scan.channel_name_vi = scan.channel_name_vi or scan.channel_name
+            for v in scan.videos:
+                if not v.title_vi:
+                    v.title_vi = v.title_zh
+
         _update_job(job_id, progress="Đang xuất file Excel (.xlsx)...")
         xlsx_path = build_channel_excel(scan, cfg.outputs_dir)
 
-        sent_tg = False
         ch_id_display = scan.channel_id or (str(scan.mid) if scan.mid else "")
-        if tg and chat_id:
-            caption = (
-                f"📊 Kênh {plat_label}: {scan.channel_name_vi or scan.channel_name}"
-                + (f" ({ch_id_display})" if ch_id_display else "")
-                + f"\n• Tổng số video: {len(scan.videos)} | Gemini: {stats.api_calls} lượt gọi"
-            )
-            sent_tg = tg.send_document(chat_id, xlsx_path, caption=caption)
-            if status_msg_id:
-                tg.delete_message(chat_id, status_msg_id)
-
         videos_payload = [
             {
                 "bvid": v.bvid,
@@ -463,6 +469,7 @@ def _run_scan_job(
             }
             for v in scan.videos[:250]
         ]
+        # Mark job DONE immediately so Mini App renders results without waiting for Telegram upload!
         _update_job(
             job_id,
             status="done",
@@ -474,12 +481,30 @@ def _run_scan_job(
                 "channel_name": scan.channel_name,
                 "channel_name_vi": scan.channel_name_vi or scan.channel_name,
                 "total_videos": len(scan.videos),
+                "folder": "scans",
                 "filename": xlsx_path.name,
                 "download_url": f"/api/files/scans/{urllib.parse.quote(xlsx_path.name)}",
-                "sent_to_telegram": sent_tg,
+                "sent_to_telegram": bool(tg and chat_id),
                 "videos": videos_payload,
             },
         )
+
+        # Send Excel to Telegram asynchronously in background
+        if tg and chat_id:
+            caption = (
+                f"📊 Kênh {plat_label}: {scan.channel_name_vi or scan.channel_name}"
+                + (f" ({ch_id_display})" if ch_id_display else "")
+                + f"\n• Tổng số video: {len(scan.videos)}"
+                + (f" | Gemini: {api_calls} lượt" if do_translate else " | Bản gốc")
+            )
+            def _bg_send() -> None:
+                try:
+                    tg.send_document(chat_id, xlsx_path, caption=caption)
+                    if status_msg_id:
+                        tg.delete_message(chat_id, status_msg_id)
+                except Exception as send_exc:
+                    print(f"[Scan TG Send Warning] {send_exc}")
+            _EXECUTOR.submit(_bg_send)
     except Exception as exc:
         err_msg = str(exc)
         _update_job(job_id, status="error", progress="Quét kênh thất bại", error=err_msg)
@@ -675,8 +700,27 @@ async def api_scan_channel(
         raise HTTPException(status_code=400, detail="Vui lòng nhập link kênh hoặc @handle / UID.")
     jid = _create_job("scan", ch[:80], user_id=user_id)
     target_chat = user_id if (req.send_to_telegram and user_id) else None
-    _EXECUTOR.submit(_run_scan_job, jid, ch, req.max_videos, target_chat, 0, req.platform)
+    _EXECUTOR.submit(_run_scan_job, jid, ch, req.max_videos, target_chat, 0, req.platform, req.translate)
     return {"status": "running", "job_id": jid}
+
+
+@app.post("/api/files/send")
+async def api_send_file_to_telegram(
+    req: SendFileRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    if not user_id or not cfg.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="Chỉ gửi được khi mở Mini App bên trong Telegram.")
+    safe_folder = Path(req.folder).name
+    safe_name = Path(req.filename).name
+    target = (cfg.outputs_dir / safe_folder / safe_name).resolve()
+    if not str(target).startswith(str(cfg.outputs_dir.resolve())) or not target.exists():
+        raise HTTPException(status_code=404, detail="File không còn trên máy chủ.")
+    ok = TelegramAPI(cfg.telegram_bot_token).send_document(user_id, target)
+    if not ok:
+        raise HTTPException(status_code=502, detail="Không gửi được file tới Telegram.")
+    return {"ok": True, "filename": target.name}
 
 
 @app.get("/api/jobs/{job_id}")

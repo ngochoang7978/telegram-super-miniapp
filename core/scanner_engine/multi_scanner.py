@@ -1,13 +1,17 @@
-"""Multi-platform channel video scanner: Bilibili, YouTube, TikTok, and Facebook."""
+"""Fast multi-platform channel scanner: Bilibili, YouTube (InnerTube + yt-dlp), TikTok, Facebook (/videos + /reels) with 30-min cache."""
 
 from __future__ import annotations
 
+import copy
 import html
 import json
 import re
+import threading
+import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 import yt_dlp
@@ -24,6 +28,40 @@ from .bilibili_scanner import (
 _URL_RE = re.compile(r"https?://[^\s<>'\"`]+", re.IGNORECASE)
 _PURE_DIGITS_RE = re.compile(r"^\d{5,15}$")
 
+# 30-minute in-memory channel scan cache
+_SCAN_CACHE_TTL_SEC = 1800.0
+_SCAN_CACHE_LOCK = threading.Lock()
+_SCAN_CACHE: Dict[Tuple[str, str, int], Tuple[float, ChannelScanResult]] = {}
+
+
+def _get_cached_scan(platform: str, norm_url: str, limit: int) -> Optional[ChannelScanResult]:
+    key = (platform, norm_url.lower(), limit)
+    now = time.time()
+    with _SCAN_CACHE_LOCK:
+        entry = _SCAN_CACHE.get(key)
+        if not entry:
+            return None
+        ts, res = entry
+        if (now - ts) > _SCAN_CACHE_TTL_SEC:
+            _SCAN_CACHE.pop(key, None)
+            return None
+        return copy.deepcopy(res)
+
+
+def _set_cached_scan(platform: str, norm_url: str, limit: int, res: ChannelScanResult) -> None:
+    key = (platform, norm_url.lower(), limit)
+    now = time.time()
+    with _SCAN_CACHE_LOCK:
+        if len(_SCAN_CACHE) > 40:
+            stale = [k for k, (t, _) in _SCAN_CACHE.items() if (now - t) > _SCAN_CACHE_TTL_SEC]
+            for k in stale:
+                _SCAN_CACHE.pop(k, None)
+            if len(_SCAN_CACHE) > 40:
+                oldest = sorted(_SCAN_CACHE.items(), key=lambda kv: kv[1][0])[:15]
+                for k, _ in oldest:
+                    _SCAN_CACHE.pop(k, None)
+        _SCAN_CACHE[key] = (now, copy.deepcopy(res))
+
 
 def _extract_first_url(raw: str) -> str:
     m = _URL_RE.search(raw or "")
@@ -37,7 +75,6 @@ def detect_channel_platform(raw_input: str, platform_hint: str = "auto") -> Tupl
     url = _extract_first_url(raw)
     low = url.lower()
 
-    # Explicit domain detection always wins when a URL is provided
     if "bilibili.com" in low or "b23.tv" in low:
         return "bilibili", url
     if "youtube.com" in low or "youtu.be" in low:
@@ -47,7 +84,6 @@ def detect_channel_platform(raw_input: str, platform_hint: str = "auto") -> Tupl
     if "facebook.com" in low or "fb.com" in low or "fb.watch" in low:
         return "facebook", url
 
-    # Non-URL shorthand inputs guided by hint or pattern
     if hint in ("youtube", "tiktok", "facebook", "bilibili"):
         handle = raw.strip().lstrip("@")
         if hint == "youtube":
@@ -97,16 +133,223 @@ def _parse_upload_ts(entry: Dict[str, Any]) -> int:
     return 0
 
 
+def _parse_view_text(raw: str) -> int:
+    """Parse YouTube localized view count text like '3,512,345 views' or '3.5M views' or '120K'."""
+    s = (raw or "").strip().upper().replace(",", "").replace(".", ".")
+    if not s:
+        return 0
+    m = re.search(r"(\d+(?:\.\d+)?)\s*([KMB])?", s)
+    if not m:
+        return 0
+    val = float(m.group(1))
+    unit = m.group(2) or ""
+    if unit == "K":
+        val *= 1_000
+    elif unit == "M":
+        val *= 1_000_000
+    elif unit == "B":
+        val *= 1_000_000_000
+    return int(val)
+
+
 def _normalize_youtube_url(url: str) -> str:
     parsed = urllib.parse.urlparse(url)
     path = parsed.path.rstrip("/")
-    # Keep playlists or explicit tabs (/videos, /shorts, /streams) intact
     if "/playlist" in path or "list=" in parsed.query:
         return url
     if re.search(r"/(videos|shorts|streams|playlists)$", path, re.IGNORECASE):
         return url
-    # Default bare channel URL to /videos tab so yt-dlp returns flat video entries cleanly
     return f"{parsed.scheme or 'https'}://{parsed.netloc}{path}/videos"
+
+
+# ---------------------------------------------------------------------------
+# Fast YouTube InnerTube Scanner (direct httpx ~1-1.5s/50 videos, yt-dlp fallback)
+# ---------------------------------------------------------------------------
+def _extract_yt_text(obj: Any) -> str:
+    if isinstance(obj, str):
+        return obj.strip()
+    if isinstance(obj, dict):
+        if isinstance(obj.get("simpleText"), str):
+            return obj["simpleText"].strip()
+        runs = obj.get("runs")
+        if isinstance(runs, list):
+            return "".join(str(r.get("text") or "") for r in runs if isinstance(r, dict)).strip()
+    return ""
+
+
+def _walk_yt_videos(obj: Any, videos: List[ChannelVideo], seen: set, continuations: List[str]) -> None:
+    if isinstance(obj, dict):
+        # Standard /videos item: videoRenderer
+        vr = obj.get("videoRenderer")
+        if isinstance(vr, dict) and vr.get("videoId"):
+            vid = str(vr["videoId"]).strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                title = _extract_yt_text(vr.get("title")) or vid
+                views_txt = _extract_yt_text(vr.get("viewCountText")) or _extract_yt_text(vr.get("shortViewCountText"))
+                dur_txt = _extract_yt_text(vr.get("lengthText"))
+                videos.append(
+                    ChannelVideo(
+                        bvid=vid,
+                        aid=0,
+                        title_zh=title,
+                        views=_parse_view_text(views_txt),
+                        comments_count=0,
+                        created=0,
+                        duration=dur_txt,
+                        url=f"https://www.youtube.com/watch?v={vid}",
+                    )
+                )
+            return
+
+        # Shorts item: reelItemRenderer / shortsLockupViewModel
+        rr = obj.get("reelItemRenderer")
+        if isinstance(rr, dict) and rr.get("videoId"):
+            vid = str(rr["videoId"]).strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                title = _extract_yt_text(rr.get("headline")) or vid
+                views_txt = _extract_yt_text(rr.get("viewCountText"))
+                videos.append(
+                    ChannelVideo(
+                        bvid=vid,
+                        aid=0,
+                        title_zh=title,
+                        views=_parse_view_text(views_txt),
+                        comments_count=0,
+                        created=0,
+                        duration="Short",
+                        url=f"https://www.youtube.com/shorts/{vid}",
+                    )
+                )
+            return
+
+        sl = obj.get("shortsLockupViewModel")
+        if isinstance(sl, dict):
+            on_tap = ((sl.get("onTap") or {}).get("innertubeCommand") or {}).get("reelWatchEndpoint") or {}
+            vid = str(on_tap.get("videoId") or "").strip()
+            if vid and vid not in seen:
+                seen.add(vid)
+                overlay = sl.get("overlayMetadata") or {}
+                title = _extract_yt_text(overlay.get("primaryText")) or vid
+                views_txt = _extract_yt_text(overlay.get("secondaryText"))
+                videos.append(
+                    ChannelVideo(
+                        bvid=vid,
+                        aid=0,
+                        title_zh=title,
+                        views=_parse_view_text(views_txt),
+                        comments_count=0,
+                        created=0,
+                        duration="Short",
+                        url=f"https://www.youtube.com/shorts/{vid}",
+                    )
+                )
+            return
+
+        # Continuation token for pagination (>30 videos)
+        cont = obj.get("continuationItemRenderer")
+        if isinstance(cont, dict):
+            tok = (
+                ((cont.get("continuationEndpoint") or {}).get("continuationCommand") or {}).get("token")
+            )
+            if isinstance(tok, str) and tok and tok not in continuations:
+                continuations.append(tok)
+            return
+
+        for v in obj.values():
+            _walk_yt_videos(v, videos, seen, continuations)
+    elif isinstance(obj, list):
+        for item in obj:
+            _walk_yt_videos(item, videos, seen, continuations)
+
+
+def _scan_youtube_innertube(
+    url: str,
+    limit: int,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> Optional[ChannelScanResult]:
+    """Direct YouTube HTML ytInitialData + InnerTube /browse continuation (2x faster than yt-dlp)."""
+    target_url = _normalize_youtube_url(url)
+    if "/playlist" in target_url or "list=" in target_url:
+        return None  # Let yt-dlp handle playlists cleanly
+
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "en-US,en;q=0.9",
+        "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAI",
+    }
+    try:
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=15.0) as c:
+            r = c.get(target_url)
+            if r.status_code != 200:
+                return None
+            raw_html = r.text
+
+            m_data = re.search(r"var ytInitialData\s*=\s*(\{.*?\});\s*</script>", raw_html, re.S)
+            if not m_data:
+                return None
+            initial = json.loads(m_data.group(1))
+
+            api_key_m = re.search(r'"INNERTUBE_API_KEY":"([^"]+)"', raw_html)
+            client_ver_m = re.search(r'"INNERTUBE_CLIENT_VERSION":"([^"]+)"', raw_html)
+            api_key = api_key_m.group(1) if api_key_m else ""
+            client_ver = client_ver_m.group(1) if client_ver_m else "2.20250101.00.00"
+
+            meta = (initial.get("metadata") or {}).get("channelMetadataRenderer") or {}
+            channel_name = str(meta.get("title") or "").strip()
+            channel_id = str(meta.get("externalId") or "").strip()
+
+            videos: List[ChannelVideo] = []
+            seen: set = set()
+            continuations: List[str] = []
+            _walk_yt_videos(initial, videos, seen, continuations)
+
+            if progress_cb and videos:
+                progress_cb("scan", min(len(videos), limit), limit, "kênh YouTube")
+
+            # Paginate via InnerTube /youtubei/v1/browse if we need more than ~30 videos
+            page_guard = 0
+            while len(videos) < limit and continuations and api_key and page_guard < 8:
+                page_guard += 1
+                tok = continuations.pop(0)
+                payload = {
+                    "context": {
+                        "client": {
+                            "hl": "en",
+                            "gl": "US",
+                            "clientName": "WEB",
+                            "clientVersion": client_ver,
+                        }
+                    },
+                    "continuation": tok,
+                }
+                pr = c.post(
+                    f"https://www.youtube.com/youtubei/v1/browse?key={api_key}",
+                    json=payload,
+                    headers={"Content-Type": "application/json", "Origin": "https://www.youtube.com"},
+                )
+                if pr.status_code != 200:
+                    break
+                before = len(videos)
+                _walk_yt_videos(pr.json(), videos, seen, continuations)
+                if progress_cb:
+                    progress_cb("scan", min(len(videos), limit), limit, "kênh YouTube")
+                if len(videos) == before:
+                    break
+
+            if not videos:
+                return None
+
+            return ChannelScanResult(
+                mid=0,
+                channel_name=channel_name or target_url,
+                videos=videos[:limit],
+                platform="youtube",
+                channel_id=channel_id or channel_name[:24],
+            )
+    except Exception:
+        return None
 
 
 def _scan_ytdlp_channel(
@@ -139,7 +382,6 @@ def _scan_ytdlp_channel(
         info = ydl.extract_info(target_url, download=False) or {}
 
     raw_entries = info.get("entries") or []
-    # Flatten 1 nested level (e.g. YouTube channel returning Videos/Shorts sub-tabs)
     flat_entries: List[Dict[str, Any]] = []
     for item in raw_entries:
         if not isinstance(item, dict):
@@ -210,22 +452,36 @@ def _scan_ytdlp_channel(
     )
 
 
-def _normalize_facebook_videos_url(url: str) -> str:
+# ---------------------------------------------------------------------------
+# Fast Parallel Facebook Scanner (/videos + /reels concurrently)
+# ---------------------------------------------------------------------------
+def _normalize_facebook_urls(url: str) -> Tuple[str, str, str]:
+    """Return (videos_url, reels_url, slug) for concurrent scanning."""
     url = url.strip()
     parsed = urllib.parse.urlparse(url)
     host = "www.facebook.com"
     path = parsed.path.rstrip("/")
     query = parsed.query
-    if path.endswith("/videos") or path.endswith("/reels"):
-        return f"https://{host}{path}" + (f"?{query}" if query else "")
+
     if "profile.php" in path and "id=" in query:
         qs = urllib.parse.parse_qs(query)
         pid = (qs.get("id") or [""])[0]
         if pid:
-            return f"https://{host}/profile.php?id={pid}&sk=videos"
-    if path and path != "/":
-        return f"https://{host}{path}/videos"
-    return url
+            return (
+                f"https://{host}/profile.php?id={pid}&sk=videos",
+                f"https://{host}/profile.php?id={pid}&sk=reels_tab",
+                pid[:30],
+            )
+
+    clean_path = re.sub(r"/(videos|reels)/?$", "", path, flags=re.IGNORECASE)
+    slug = clean_path.strip("/").split("/")[0] if clean_path.strip("/") else "fb"
+    if clean_path and clean_path != "/":
+        return (
+            f"https://{host}{clean_path}/videos",
+            f"https://{host}{clean_path}/reels/",
+            slug[:30],
+        )
+    return url, "", slug[:30]
 
 
 def _walk_fb_videos(obj: Any, found: List[Dict[str, Any]]) -> None:
@@ -244,10 +500,15 @@ def _walk_fb_videos(obj: Any, found: List[Dict[str, Any]]) -> None:
                     "video_view_count",
                     "savable_title",
                     "canonical_uri_with_fallback",
+                    "short_form_video_context",
                 )
             )
         ):
             found.append(obj)
+        # Reels often store video id inside short_form_video_context.video
+        sf = obj.get("short_form_video_context")
+        if isinstance(sf, dict) and isinstance(sf.get("video"), dict):
+            found.append(sf["video"])
         for v in obj.values():
             _walk_fb_videos(v, found)
     elif isinstance(obj, list):
@@ -288,18 +549,9 @@ def _extract_fb_comments(node: Dict[str, Any]) -> int:
     return 0
 
 
-def _scan_facebook_channel(
-    url: str,
-    settings: Settings,
-    progress_cb: Optional[ProgressCallback] = None,
-) -> ChannelScanResult:
-    max_videos = int(settings.max_videos or 0)
-    limit = max_videos if max_videos > 0 else 100
-    target_url = _normalize_facebook_videos_url(url)
-
-    if progress_cb:
-        progress_cb("scan", 0, limit, "trang Facebook")
-
+def _fetch_fb_page_html(target_url: str) -> str:
+    if not target_url:
+        return ""
     headers = {
         "User-Agent": USER_AGENT,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -307,21 +559,52 @@ def _scan_facebook_channel(
         "Sec-Fetch-Mode": "navigate",
         "Sec-Fetch-Site": "none",
     }
+    try:
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=18.0) as c:
+            r = c.get(target_url)
+            return r.text if r.status_code == 200 else ""
+    except Exception:
+        return ""
 
-    with httpx.Client(headers=headers, follow_redirects=True, timeout=20.0) as c:
-        resp = c.get(target_url)
-        if resp.status_code != 200:
-            raise RuntimeError(f"Không tải được trang Facebook (HTTP {resp.status_code}).")
-        raw_html = resp.text
 
-    scripts = re.findall(r'<script[^>]+type="application/json"[^>]*>(.*?)</script>', raw_html, re.S)
+def _scan_facebook_channel(
+    url: str,
+    settings: Settings,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> ChannelScanResult:
+    max_videos = int(settings.max_videos or 0)
+    limit = max_videos if max_videos > 0 else 100
+    videos_url, reels_url, slug = _normalize_facebook_urls(url)
+
+    if progress_cb:
+        progress_cb("scan", 0, limit, "Facebook (/videos + /reels)")
+
+    # Fetch /videos and /reels concurrently in ~1.2s total
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_vid = pool.submit(_fetch_fb_page_html, videos_url)
+        f_reel = pool.submit(_fetch_fb_page_html, reels_url)
+        html_videos = f_vid.result()
+        html_reels = f_reel.result()
+
+    if not html_videos and not html_reels:
+        raise RuntimeError("Không tải được trang Facebook (có thể yêu cầu đăng nhập hoặc link không hợp lệ).")
+
     found: List[Dict[str, Any]] = []
-    for s in scripts:
-        if "playable_duration_in_ms" in s or "savable_title" in s or '"__typename":"Video"' in s:
-            try:
-                _walk_fb_videos(json.loads(s), found)
-            except Exception:
-                continue
+    for raw_html in (html_videos, html_reels):
+        if not raw_html:
+            continue
+        scripts = re.findall(r'<script[^>]+type="application/json"[^>]*>(.*?)</script>', raw_html, re.S)
+        for s in scripts:
+            if (
+                "playable_duration_in_ms" in s
+                or "savable_title" in s
+                or '"__typename":"Video"' in s
+                or "short_form_video_context" in s
+            ):
+                try:
+                    _walk_fb_videos(json.loads(s), found)
+                except Exception:
+                    continue
 
     by_id: Dict[str, Dict[str, Any]] = {}
     for node in found:
@@ -333,7 +616,6 @@ def _scan_facebook_channel(
             if v is not None and (k not in merged or not merged[k]):
                 merged[k] = v
 
-    # Fallback: extract page name from owner or <title>
     page_name = ""
     for node in by_id.values():
         owner = node.get("owner")
@@ -341,12 +623,12 @@ def _scan_facebook_channel(
             page_name = str(owner["name"]).strip()
             break
     if not page_name:
-        tm = re.search(r"<title>(.*?)</title>", raw_html, re.S | re.I)
-        if tm:
-            page_name = html.unescape(tm.group(1)).split("|")[0].strip()
-    if not page_name:
-        parsed = urllib.parse.urlparse(target_url)
-        page_name = parsed.path.strip("/").split("/")[0] or "Facebook_Page"
+        for raw_html in (html_videos, html_reels):
+            tm = re.search(r"<title>(.*?)</title>", raw_html, re.S | re.I)
+            if tm:
+                page_name = html.unescape(tm.group(1)).split("|")[0].strip()
+                break
+    page_name = page_name or slug or "Facebook_Page"
 
     videos: List[ChannelVideo] = []
     for vid, node in by_id.items():
@@ -385,19 +667,18 @@ def _scan_facebook_channel(
     if not videos:
         raise RuntimeError(
             "Không quét được danh sách video công khai từ trang Facebook này "
-            "(trang có thể yêu cầu đăng nhập hoặc chưa có tab Video công khai)."
+            "(trang có thể yêu cầu đăng nhập hoặc chưa có video công khai)."
         )
 
     if progress_cb:
-        progress_cb("scan", len(videos), len(videos), "trang Facebook")
+        progress_cb("scan", len(videos), len(videos), "Facebook")
 
-    slug = urllib.parse.urlparse(target_url).path.strip("/").split("/")[0] or "fb"
     return ChannelScanResult(
         mid=0,
         channel_name=page_name,
         videos=videos,
         platform="facebook",
-        channel_id=slug[:30],
+        channel_id=slug,
     )
 
 
@@ -406,16 +687,35 @@ def scan_any_channel(
     settings: Settings,
     platform_hint: str = "auto",
     progress_cb: Optional[ProgressCallback] = None,
+    use_cache: bool = True,
 ) -> ChannelScanResult:
-    """Unified channel scanner routing automatically to Bilibili, YouTube, TikTok, or Facebook."""
+    """Unified ultra-fast channel scanner (Bilibili, YouTube InnerTube/yt-dlp, TikTok, Facebook parallel /videos+/reels)."""
     platform, normalized = detect_channel_platform(channel_input, platform_hint=platform_hint)
+    limit = int(settings.max_videos or 0)
+
+    if use_cache:
+        cached = _get_cached_scan(platform, normalized, limit)
+        if cached is not None:
+            if progress_cb:
+                progress_cb("scan", len(cached.videos), len(cached.videos), f"{platform} (cache)")
+            return cached
+
     if platform == "bilibili":
         res = scan_bilibili_channel(normalized, settings, progress_cb=progress_cb)
         res.platform = "bilibili"
         res.channel_id = str(res.mid)
-        return res
-    if platform in ("youtube", "tiktok"):
-        return _scan_ytdlp_channel(platform, normalized, settings, progress_cb=progress_cb)
-    if platform == "facebook":
-        return _scan_facebook_channel(normalized, settings, progress_cb=progress_cb)
-    raise ValueError(f"Nền tảng chưa hỗ trợ: {platform}")
+    elif platform == "youtube":
+        eff_limit = limit if limit > 0 else 150
+        res = _scan_youtube_innertube(normalized, eff_limit, progress_cb=progress_cb)
+        if res is None:
+            res = _scan_ytdlp_channel("youtube", normalized, settings, progress_cb=progress_cb)
+    elif platform == "tiktok":
+        res = _scan_ytdlp_channel("tiktok", normalized, settings, progress_cb=progress_cb)
+    elif platform == "facebook":
+        res = _scan_facebook_channel(normalized, settings, progress_cb=progress_cb)
+    else:
+        raise ValueError(f"Nền tảng chưa hỗ trợ: {platform}")
+
+    if res.videos:
+        _set_cached_scan(platform, normalized, limit, res)
+    return res
