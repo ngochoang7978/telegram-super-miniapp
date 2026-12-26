@@ -175,10 +175,24 @@ def _pack_chunks(items: List[Tuple[int, str]], max_chars: int = MAX_CHARS_PER_CA
     return chunks
 
 
+_VI_DIACRITICS_RE = re.compile(
+    r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]"
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+
+
+def _is_already_vietnamese(text: str) -> bool:
+    s = (text or "").strip()
+    if not s or _CJK_RE.search(s):
+        return False
+    return len(_VI_DIACRITICS_RE.findall(s)) >= 2
+
+
 def _build_prompt(batch: List[Tuple[int, str]]) -> str:
     body = "\n".join(f"K{idx}|{text}" for idx, text in batch)
     return (
-        "Dịch toàn bộ các dòng (tên kênh và tiêu đề video) dưới đây từ tiếng Trung sang tiếng Việt tự nhiên, ngắn gọn. "
+        "Dịch toàn bộ các dòng (tên kênh và tiêu đề video) dưới đây sang tiếng Việt tự nhiên, ngắn gọn "
+        "(nếu dòng nào đã là tiếng Việt sẵn thì giữ nguyên). "
         "Bắt buộc giữ nguyên chính xác mã K<số>| ở đầu mỗi dòng, mỗi mục 1 dòng, "
         "không thêm lời giải thích hay định dạng markdown.\n"
         f"{body}"
@@ -213,9 +227,19 @@ def translate_channel_content(
         unique_texts.append(norm)
         return new_id
 
-    channel_name_ref = None if scan.channel_name_vi else register(scan.channel_name)
+    channel_name_ref = None
+    if not scan.channel_name_vi:
+        if _is_already_vietnamese(scan.channel_name):
+            scan.channel_name_vi = _normalize_line(scan.channel_name)
+        else:
+            channel_name_ref = register(scan.channel_name)
+
     for v in scan.videos:
-        title_refs.append(register(v.title_zh))
+        if _is_already_vietnamese(v.title_zh):
+            v.title_vi = _normalize_line(v.title_zh)
+            title_refs.append(None)
+        else:
+            title_refs.append(register(v.title_zh))
 
     stats = TranslationStats(total_items=total_items, unique_items=len(unique_texts))
     if not unique_texts:
@@ -264,7 +288,7 @@ def translate_channel_content(
         tid = title_refs[v_idx]
         if tid is not None:
             video.title_vi = translated_map.get(tid, _normalize_line(video.title_zh))
-        else:
-            video.title_vi = ""
+        elif not video.title_vi:
+            video.title_vi = _normalize_line(video.title_zh)
 
     return stats

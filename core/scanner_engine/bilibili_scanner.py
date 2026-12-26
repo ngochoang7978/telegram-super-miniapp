@@ -52,6 +52,8 @@ class ChannelScanResult:
     channel_name: str
     channel_name_vi: str = ""
     videos: List[ChannelVideo] = field(default_factory=list)
+    platform: str = "bilibili"
+    channel_id: str = ""
 
 
 def load_cookies_readonly(cookies_file: Path) -> Dict[str, str]:

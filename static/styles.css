@@ -135,6 +135,30 @@ textarea:focus, input:focus, select:focus {
 .input-group { margin-bottom: 10px; }
 .input-row-2 { display: grid; grid-template-columns: 1fr auto; gap: 8px; align-items: center; }
 
+/* Platform Quick Selector Pills */
+.plat-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+.plat-pill {
+  border: 1.5px solid var(--border);
+  background: #FFFFFF;
+  color: var(--ink-icon);
+  border-radius: 999px;
+  padding: 5px 11px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+.plat-pill.active {
+  background: var(--red);
+  color: #FFFFFF;
+  border-color: var(--red);
+}
+
 .options-row { display: flex; flex-wrap: wrap; gap: 10px 16px; margin-bottom: 12px; }
 .toggle { display: flex; align-items: center; gap: 7px; font-size: 13px; color: var(--text); cursor: pointer; }
 .toggle input { width: 16px; height: 16px; accent-color: var(--red); }

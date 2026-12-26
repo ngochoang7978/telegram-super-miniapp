@@ -24,8 +24,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from core.config import Settings, get_settings
-from core.scanner_engine.bilibili_scanner import scan_channel
 from core.scanner_engine.excel_builder import build_channel_excel
+from core.scanner_engine.multi_scanner import scan_any_channel
 from core.scanner_engine.translator import translate_channel_content
 from core.tiktok_engine.database import AssistantDatabase
 from core.tiktok_engine.keyword_expander import (
@@ -301,6 +301,7 @@ class ResendRequest(BaseModel):
 
 class ScanRequest(BaseModel):
     channel: str
+    platform: str = "auto"
     max_videos: int = 0
     send_to_telegram: bool = True
 
@@ -411,6 +412,7 @@ def _run_scan_job(
     max_videos: int,
     chat_id: Optional[int],
     status_msg_id: int = 0,
+    platform_hint: str = "auto",
 ) -> None:
     cfg = get_settings()
     if max_videos > 0:
@@ -420,12 +422,15 @@ def _run_scan_job(
         def _prog(phase: str, done: int, total: int, detail: str) -> None:
             _update_job(job_id, progress=f"Đang quét {detail}: {done}/{total or '?'} video...")
 
-        _update_job(job_id, progress="Đang lấy danh sách video kênh Bilibili...")
-        scan = scan_channel(channel_input, cfg, progress_cb=_prog)
+        _update_job(job_id, progress="Đang lấy danh sách video kênh...")
+        scan = scan_any_channel(channel_input, cfg, platform_hint=platform_hint, progress_cb=_prog)
         if not scan.videos:
-            raise RuntimeError("Không tìm thấy video nào từ kênh Bilibili này.")
+            raise RuntimeError("Không tìm thấy video nào từ kênh này.")
 
-        _update_job(job_id, progress=f"Đang dịch {len(scan.videos)} tiêu đề sang tiếng Việt bằng Gemini...")
+        plat_labels = {"bilibili": "Bilibili", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
+        plat_label = plat_labels.get(scan.platform, scan.platform.upper())
+
+        _update_job(job_id, progress=f"Đang dịch {len(scan.videos)} tiêu đề ({plat_label})...")
         stats = translate_channel_content(
             scan,
             cfg,
@@ -435,10 +440,12 @@ def _run_scan_job(
         xlsx_path = build_channel_excel(scan, cfg.outputs_dir)
 
         sent_tg = False
+        ch_id_display = scan.channel_id or (str(scan.mid) if scan.mid else "")
         if tg and chat_id:
             caption = (
-                f"📊 Kênh Bilibili: {scan.channel_name_vi or scan.channel_name} (UID {scan.mid})\n"
-                f"• Tổng số video: {len(scan.videos)} | Gemini: {stats.api_calls} lượt gọi"
+                f"📊 Kênh {plat_label}: {scan.channel_name_vi or scan.channel_name}"
+                + (f" ({ch_id_display})" if ch_id_display else "")
+                + f"\n• Tổng số video: {len(scan.videos)} | Gemini: {stats.api_calls} lượt gọi"
             )
             sent_tg = tg.send_document(chat_id, xlsx_path, caption=caption)
             if status_msg_id:
@@ -461,7 +468,9 @@ def _run_scan_job(
             status="done",
             progress=f"Quét xong {len(scan.videos)} video!",
             result={
-                "mid": scan.mid,
+                "platform": scan.platform,
+                "platform_label": plat_label,
+                "mid": ch_id_display,
                 "channel_name": scan.channel_name,
                 "channel_name_vi": scan.channel_name_vi or scan.channel_name,
                 "total_videos": len(scan.videos),
@@ -475,7 +484,7 @@ def _run_scan_job(
         err_msg = str(exc)
         _update_job(job_id, status="error", progress="Quét kênh thất bại", error=err_msg)
         if tg and chat_id:
-            txt = f"❌ <b>Lỗi quét kênh Bilibili:</b>\n<code>{html.escape(err_msg[:750])}</code>"
+            txt = f"❌ <b>Lỗi quét kênh:</b>\n<code>{html.escape(err_msg[:750])}</code>"
             if status_msg_id:
                 tg.edit_message(chat_id, status_msg_id, txt)
             else:
@@ -663,10 +672,10 @@ async def api_scan_channel(
 ) -> Dict[str, Any]:
     ch = (req.channel or "").strip()
     if not ch:
-        raise HTTPException(status_code=400, detail="Vui lòng nhập link kênh Bilibili hoặc UID.")
+        raise HTTPException(status_code=400, detail="Vui lòng nhập link kênh hoặc @handle / UID.")
     jid = _create_job("scan", ch[:80], user_id=user_id)
     target_chat = user_id if (req.send_to_telegram and user_id) else None
-    _EXECUTOR.submit(_run_scan_job, jid, ch, req.max_videos, target_chat, 0)
+    _EXECUTOR.submit(_run_scan_job, jid, ch, req.max_videos, target_chat, 0, req.platform)
     return {"status": "running", "job_id": jid}
 
 
@@ -1017,12 +1026,12 @@ def _process_telegram_message_sync(msg: Dict[str, Any], cfg: Settings) -> None:
             )
             return
 
-        # Channel scan command or direct space.bilibili.com link
+        # Channel scan command (/scan <url>) or direct space.bilibili.com link
         if text.startswith("/scan") or _BILI_CHANNEL_RE.search(text):
             ch_input = text[len("/scan") :].strip() if text.startswith("/scan") else text
-            st = tg.send_message(chat_id, "⏳ Đang quét toàn bộ video kênh Bilibili trên Cloud...")
+            st = tg.send_message(chat_id, "⏳ Đang quét danh sách video kênh trên Cloud...")
             jid = _create_job("scan", ch_input[:80], user_id=user_id)
-            _run_scan_job(jid, ch_input, 0, chat_id, int(st.get("message_id") or 0))
+            _run_scan_job(jid, ch_input, 0, chat_id, int(st.get("message_id") or 0), "auto")
             return
 
         # Video translation command (/force, /clean, /resend, or plain link)

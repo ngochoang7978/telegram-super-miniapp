@@ -12,6 +12,7 @@
   const initData = tg ? (tg.initData || "") : "";
   const state = {
     weekOffset: 0,
+    scanPlatform: "auto",
     scannedVideos: [],
     topicsLoaded: false,
     topicsData: [],
@@ -201,11 +202,29 @@
     tick();
   }
 
-  // --- Tab 2: Bilibili Channel Scanner ---
+  // --- Tab 2: Multi-Platform Channel Scanner (Bilibili · YouTube · TikTok · Facebook) ---
+  const SCAN_PLACEHOLDERS = {
+    auto: "Dán link kênh Bilibili, YouTube, TikTok, Facebook...",
+    bilibili: "Link space.bilibili.com/... hoặc UID số...",
+    youtube: "Link youtube.com/@kênh hoặc @handle...",
+    tiktok: "Link tiktok.com/@kênh hoặc @username...",
+    facebook: "Link facebook.com/tenpage/videos...",
+  };
+
+  document.querySelectorAll("#scan-plat-pills .plat-pill").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      haptic("light");
+      state.scanPlatform = btn.dataset.splat || "auto";
+      document.querySelectorAll("#scan-plat-pills .plat-pill").forEach((x) => x.classList.toggle("active", x === btn));
+      const inp = document.getElementById("channel-input");
+      if (inp) inp.placeholder = SCAN_PLACEHOLDERS[state.scanPlatform] || SCAN_PLACEHOLDERS.auto;
+    });
+  });
+
   document.getElementById("btn-scan").addEventListener("click", async () => {
     const ch = document.getElementById("channel-input").value.trim();
     const maxV = parseInt(document.getElementById("scan-limit").value || "0", 10) || 0;
-    if (!ch) { toast("Nhập link kênh hoặc UID."); return; }
+    if (!ch) { toast("Nhập link kênh hoặc @handle / UID."); return; }
 
     const box = document.getElementById("scan-status-box");
     const resBox = document.getElementById("scan-results-box");
@@ -219,7 +238,7 @@
     try {
       const resp = await api("/api/scan", {
         method: "POST",
-        body: JSON.stringify({ channel: ch, max_videos: maxV, send_to_telegram: true }),
+        body: JSON.stringify({ channel: ch, platform: state.scanPlatform, max_videos: maxV, send_to_telegram: true }),
       });
       pollJob(resp.job_id, (job) => {
         if (job.status === "running") {
@@ -228,8 +247,9 @@
           const r = job.result || {};
           box.classList.add("hidden");
           resBox.classList.remove("hidden");
-          document.getElementById("scan-channel-title").textContent = `${r.channel_name_vi} (${r.mid})`;
-          document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video`;
+          document.getElementById("scan-platform-badge").textContent = (r.platform_label || r.platform || "KÊNH").toUpperCase();
+          document.getElementById("scan-channel-title").textContent = r.channel_name_vi || r.channel_name || "";
+          document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video${r.mid ? ` · ${r.mid}` : ""}`;
           document.getElementById("scan-xlsx-link").href = r.download_url;
           state.scannedVideos = r.videos || [];
           renderScanList("");

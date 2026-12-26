@@ -48,10 +48,10 @@ def build_channel_excel(scan: ChannelScanResult, outputs_dir: Path) -> Path:
         "STT",
         "Tiêu đề (Tiếng Việt)",
         "Lượt xem",
-        "Lượt bình luận",
+        "Bình luận / Tương tác",
         "Ngày đăng",
         "Thời lượng",
-        "BVID",
+        "Mã Video",
         "Link video",
     ]
     rows: List[List[Any]] = []
@@ -68,18 +68,21 @@ def build_channel_excel(scan: ChannelScanResult, outputs_dir: Path) -> Path:
         ])
 
     stamp = datetime.now(tz=VN_TZ).strftime("%Y%m%d_%H%M")
-    safe_name = _safe_filename(scan.channel_name_vi or scan.channel_name or str(scan.mid))
-    out_path = outputs_dir / "scans" / f"Bilibili_{safe_name}_{scan.mid}_{stamp}.xlsx"
+    plat_map = {"bilibili": "Bilibili", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
+    plat_label = plat_map.get(str(getattr(scan, "platform", "bilibili")).lower(), "Channel")
+    ch_id = _safe_filename(str(getattr(scan, "channel_id", "") or scan.mid or "ch"))[:24]
+    safe_name = _safe_filename(scan.channel_name_vi or scan.channel_name or ch_id)
+    out_path = outputs_dir / "scans" / f"{plat_label}_{safe_name}_{ch_id}_{stamp}.xlsx"
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     wb = Workbook()
     ws = wb.active
     ws.title = "Danh sach Video"
 
-    col_widths = [7, 56, 14, 15, 18, 12, 18, 44]
-    header_fill = PatternFill(start_color="1F4E78", end_color="1F4E78", fill_type="solid")
+    col_widths = [7, 56, 14, 18, 18, 12, 20, 44]
+    header_fill = PatternFill(start_color="AC121E", end_color="AC121E", fill_type="solid")
     header_font = Font(name="Calibri", size=11, bold=True, color="FFFFFF")
-    zebra_fill = PatternFill(start_color="F5F8FC", end_color="F5F8FC", fill_type="solid")
+    zebra_fill = PatternFill(start_color="FDF5F5", end_color="FDF5F5", fill_type="solid")
     base_font = Font(name="Calibri", size=10.5, color="111827")
     link_font = Font(name="Calibri", size=10.5, color="0563C1", underline="single")
     thin_side = Side(border_style="thin", color="D9E1EC")

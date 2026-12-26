@@ -4,10 +4,10 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Siêu Trợ Lý Video</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png?v=4" />
-  <link rel="apple-touch-icon" href="/static/logo.png?v=4" />
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=5" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=5" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=4" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
 </head>
 <body>
   <header class="topbar">
@@ -64,21 +64,29 @@
       <div id="translate-status-box" class="card hidden"></div>
     </section>
 
-    <!-- TAB 2: QUÉT KÊNH BILIBILI -->
+    <!-- TAB 2: QUÉT KÊNH ĐA NỀN TẢNG -->
     <section id="tab-scan" class="tab-panel">
       <div class="card">
         <div class="section-head">
           <div class="icon-tile">
             <svg viewBox="0 0 24 24" fill="currentColor"><path d="M4 20h16v-2H4v2zm1-4h3V9H5v7zm5 0h3V4h-3v12zm5 0h3v-5h-3v5z"/></svg>
           </div>
-          <div class="card-title">Quét Kênh Bilibili</div>
+          <div class="card-title">Quét Kênh</div>
+        </div>
+
+        <div class="plat-pills" id="scan-plat-pills">
+          <button class="plat-pill active" type="button" data-splat="auto">Tự nhận</button>
+          <button class="plat-pill" type="button" data-splat="bilibili">Bilibili</button>
+          <button class="plat-pill" type="button" data-splat="youtube">YouTube</button>
+          <button class="plat-pill" type="button" data-splat="tiktok">TikTok</button>
+          <button class="plat-pill" type="button" data-splat="facebook">Facebook</button>
         </div>
 
         <div class="input-group">
-          <input id="channel-input" type="text" placeholder="Link kênh Bilibili hoặc UID..." />
+          <input id="channel-input" type="text" placeholder="Dán link kênh Bilibili, YouTube, TikTok, Facebook..." />
         </div>
         <div class="input-row-2">
-          <input id="scan-limit" type="number" min="0" max="500" value="50" placeholder="Số video (0 = tất cả)" />
+          <input id="scan-limit" type="number" min="0" max="500" value="50" placeholder="Số video" />
           <button id="btn-scan" class="btn btn-primary" type="button">
             <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.23 4.24 1.42-1.42-4.24-4.23A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/></svg>
             <span>Quét</span>
@@ -91,7 +99,10 @@
         <div class="card">
           <div class="scan-header">
             <div>
-              <div id="scan-channel-title" class="card-title"></div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span id="scan-platform-badge" class="badge badge-red"></span>
+                <div id="scan-channel-title" class="card-title"></div>
+              </div>
               <div id="scan-channel-meta" class="card-sub"></div>
             </div>
             <a id="scan-xlsx-link" class="btn btn-primary btn-sm" target="_blank">
@@ -99,7 +110,7 @@
               <span>Excel</span>
             </a>
           </div>
-          <input id="scan-filter" type="text" placeholder="Lọc tiêu đề hoặc BVID..." />
+          <input id="scan-filter" type="text" placeholder="Lọc tiêu đề hoặc mã..." />
         </div>
         <div id="scan-video-list" class="list-stack"></div>
       </div>
@@ -220,6 +231,6 @@
   </nav>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>
