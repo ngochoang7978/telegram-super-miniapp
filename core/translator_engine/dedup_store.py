@@ -69,6 +69,7 @@ class DuplicateRecord:
     docx_path: Optional[Path]
     updated_at: str
     matched_by: str  # "url_alias" | "cache_key" | "disk_folder"
+    has_article: bool = False
 
 
 def _now_str(offset_hours: int = 7) -> str:
@@ -197,6 +198,7 @@ def _push_dedup_snapshot_sync(settings: Settings) -> bool:
                 "title": str(v.get("title") or "")[:160],
                 "title_vi": str(v.get("title_vi") or "")[:160],
                 "updated_at": str(v.get("updated_at") or ""),
+                "has_article": bool(v.get("has_article")),
             }
         compact_aliases = dict(_MEM_ALIASES)
 
@@ -354,6 +356,7 @@ def _record_from_entry(cache_key: str, entry: Dict[str, Any], matched_by: str) -
         docx_path=docx_path if (docx_path and docx_path.exists()) else None,
         updated_at=str(entry.get("updated_at") or "Không rõ"),
         matched_by=matched_by,
+        has_article=bool(entry.get("has_article")),
     )
 
 
@@ -440,6 +443,148 @@ def _register_aliases_for_key(
     return changed
 
 
+def _safe_article_filename(cache_key: str) -> str:
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", (cache_key or "item").strip())[:80]
+
+
+def _local_article_path(cache_key: str, settings: Settings) -> Path:
+    return settings.outputs_dir / _safe_article_filename(cache_key) / "article.json"
+
+
+def _push_article_to_cloud(cache_key: str, payload: Dict[str, Any], settings: Settings) -> None:
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if not token or not repo:
+        return
+    cloud_path = f"articles/{_safe_article_filename(cache_key)}.json"
+    url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    for attempt in range(2):
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
+                sha = None
+                gr = c.get(url)
+                if gr.status_code == 200:
+                    sha = gr.json().get("sha")
+                req_body: Dict[str, Any] = {"message": f"Save article {cache_key}", "content": b64}
+                if sha:
+                    req_body["sha"] = sha
+                pr = c.put(url, json=req_body)
+                if pr.status_code in (200, 201):
+                    return
+                if pr.status_code == 409 and attempt == 0:
+                    continue
+                print(f"[DedupStore] Article sync failed ({cache_key}): {pr.status_code}")
+                return
+        except Exception as exc:
+            print(f"[DedupStore] Article sync error ({cache_key}): {exc}")
+            return
+
+
+def save_article_content(cache_key: str, payload: Dict[str, Any], settings: Settings) -> None:
+    """Save translated article locally + sync asynchronously to private Cloud articles/{key}.json."""
+    lp = _local_article_path(cache_key, settings)
+    _write_disk_json(lp, payload)
+    if is_dedup_cloud_enabled(settings):
+        threading.Thread(target=_push_article_to_cloud, args=(cache_key, dict(payload), settings), daemon=True).start()
+
+
+def load_article_content(cache_key: str, settings: Settings) -> Optional[Dict[str, Any]]:
+    """Load saved article from local disk first (<1ms), falling back to private GitHub Cloud repo."""
+    lp = _local_article_path(cache_key, settings)
+    local_data = _read_disk_json(lp)
+    if local_data and local_data.get("content_md"):
+        return local_data
+
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if token and repo:
+        cloud_path = f"articles/{_safe_article_filename(cache_key)}.json"
+        url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=15.0) as c:
+                r = c.get(url)
+                if r.status_code == 200:
+                    b64 = r.json().get("content", "")
+                    if b64:
+                        parsed = json.loads(base64.b64decode(b64).decode("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("content_md"):
+                            _write_disk_json(lp, parsed)
+                            return parsed
+        except Exception as exc:
+            print(f"[DedupStore] Error reading article from Cloud ({cache_key}): {exc}")
+    return None
+
+
+def ensure_dedup_docx(cache_key: str, settings: Settings) -> Path:
+    """Return existing .docx on disk or rebuild 3-column 11pt Times New Roman .docx from Cloud-saved article in <0.2s."""
+    index = load_cache_index(settings)
+    entry = index.get(cache_key)
+    if isinstance(entry, dict):
+        raw_p = str(entry.get("docx_path") or "").strip()
+        if raw_p:
+            p = Path(raw_p)
+            if p.exists():
+                return p
+
+    # Check outputs/<cache_key>/*.docx on disk
+    out_dir = settings.outputs_dir / _safe_article_filename(cache_key)
+    if out_dir.exists() and out_dir.is_dir():
+        found = sorted(out_dir.glob("*.docx"), key=lambda x: x.stat().st_mtime, reverse=True)
+        if found:
+            return found[0]
+
+    # Rebuild from saved article (local or Cloud)
+    art = load_article_content(cache_key, settings)
+    if not art or not art.get("content_md"):
+        raise FileNotFoundError(
+            "Video này được dịch trước khi bật lưu toàn văn Cloud nên chưa có nội dung lưu trữ. "
+            "Hãy bấm 'Dịch lại' 1 lần để lưu vĩnh viễn!"
+        )
+
+    from .browser_collector import BilibiliVideoData
+    from .docx_builder import build_complete_video_docx, build_social_video_docx, sanitize_docx_filename
+    from .social_collector import SocialVideoData
+
+    plat = str(art.get("platform") or "bilibili").lower()
+    vid = str(art.get("video_id") or cache_key)
+    title_vi = str(art.get("title_vi") or art.get("title") or vid)
+    summary_vi = str(art.get("summary_vi") or "")
+    content_md = str(art.get("content_md") or "")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    docx_path = out_dir / sanitize_docx_filename(title_vi, cache_key)
+
+    if plat == "bilibili":
+        vd = BilibiliVideoData(
+            video_id=vid,
+            url=str(art.get("url") or f"https://www.bilibili.com/video/{vid}"),
+            title=str(art.get("title") or title_vi),
+            author=str(art.get("author") or "Bilibili"),
+            views=int(art.get("views") or 0),
+            duration_sec=int(art.get("duration_sec") or 0),
+        )
+        build_complete_video_docx(vd, title_vi, content_md, [], docx_path, platform_name="Bilibili", summary_vi=summary_vi)
+    else:
+        sd = SocialVideoData(
+            platform=plat,
+            video_id=vid,
+            url=str(art.get("url") or ""),
+            title=str(art.get("title") or title_vi),
+            author=str(art.get("author") or plat.title()),
+            views=int(art.get("views") or 0),
+            duration_sec=int(art.get("duration_sec") or 0),
+        )
+        build_social_video_docx(sd, title_vi, content_md, "Bản lưu Cloud", docx_path, summary_vi=summary_vi)
+
+    # Update local docx_path reference
+    with _LOCK:
+        if isinstance(_MEM_INDEX.get(cache_key), dict):
+            _MEM_INDEX[cache_key]["docx_path"] = str(docx_path)
+            _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
+    return docx_path
+
+
 def record_processed_video(
     routed: RoutedVideoInput,
     raw_text: str,
@@ -447,9 +592,16 @@ def record_processed_video(
     title_vi: str,
     docx_path: Path,
     settings: Settings,
+    summary_vi: str = "",
+    content_md: str = "",
+    author: str = "",
+    views: int = 0,
+    duration_sec: int = 0,
 ) -> None:
-    """Persist processed video into RAM, disk, and permanent private GitHub Cloud registry."""
+    """Persist processed video into RAM, disk, and permanent private GitHub Cloud registry + article file."""
     _ensure_mem_loaded(settings)
+    now_s = _now_str(settings.timezone_offset_hours)
+    has_art = bool((content_md or "").strip())
     with _LOCK:
         _MEM_INDEX[routed.cache_key] = {
             "platform": routed.platform,
@@ -458,10 +610,30 @@ def record_processed_video(
             "title": orig_title,
             "title_vi": title_vi,
             "docx_path": str(docx_path),
-            "updated_at": _now_str(settings.timezone_offset_hours),
+            "updated_at": now_s,
+            "has_article": has_art,
         }
         _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
     _register_aliases_for_key(raw_text, routed.resolved_url, routed.cache_key, settings, sync_cloud=False)
+    if has_art:
+        save_article_content(
+            routed.cache_key,
+            {
+                "cache_key": routed.cache_key,
+                "platform": routed.platform,
+                "video_id": routed.video_id,
+                "url": routed.resolved_url,
+                "author": author,
+                "views": int(views or 0),
+                "duration_sec": int(duration_sec or 0),
+                "title": orig_title,
+                "title_vi": title_vi,
+                "summary_vi": summary_vi,
+                "content_md": content_md,
+                "updated_at": now_s,
+            },
+            settings,
+        )
     _schedule_cloud_sync(settings)
 
 

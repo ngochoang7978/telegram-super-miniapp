@@ -58,10 +58,12 @@ from core.tiktok_engine.proposal_store import (
 )
 from core.translator_engine.dedup_store import (
     DuplicateRecord,
+    ensure_dedup_docx,
     find_duplicate_by_raw_text,
     find_duplicate_video,
     get_dedup_stats,
     is_dedup_cloud_enabled,
+    load_article_content,
     load_cache_index,
     sync_dedup_from_cloud,
 )
@@ -414,6 +416,7 @@ def _run_translate_job(
             result={
                 "platform": out.platform,
                 "video_id": out.video_id,
+                "cache_key": out.docx_path.parent.name if out.docx_path else out.video_id,
                 "title": out.title,
                 "title_vi": out.title_vi,
                 "folder": out.docx_path.parent.name if out.docx_path else "",
@@ -640,10 +643,37 @@ async def api_history(
             "title_vi": title_vi,
             "updated_at": str(v.get("updated_at") or ""),
             "has_file": exists,
+            "has_article": bool(v.get("has_article")) or (cfg.outputs_dir / k / "article.json").exists(),
             "download_url": f"/api/files/{dp.parent.name}/{urllib.parse.quote(dp.name)}" if exists and dp else "",
         })
     rows.sort(key=lambda x: x["updated_at"], reverse=True)
     return {"total": len(rows), "items": rows[:limit]}
+
+
+@app.get("/api/articles/{cache_key}")
+async def api_get_saved_article(
+    cache_key: str,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    art = load_article_content(cache_key, cfg)
+    if not art or not art.get("content_md"):
+        raise HTTPException(
+            status_code=404,
+            detail="Bài viết này được dịch trước khi bật lưu toàn văn Cloud. Hãy bấm 'Dịch lại' 1 lần để lưu vĩnh viễn!",
+        )
+    return {
+        "cache_key": cache_key,
+        "platform": str(art.get("platform") or ""),
+        "video_id": str(art.get("video_id") or cache_key),
+        "url": str(art.get("url") or ""),
+        "author": str(art.get("author") or ""),
+        "views": int(art.get("views") or 0),
+        "title_vi": str(art.get("title_vi") or art.get("title") or cache_key),
+        "summary_vi": str(art.get("summary_vi") or ""),
+        "content_md": str(art.get("content_md") or ""),
+        "updated_at": str(art.get("updated_at") or ""),
+    }
 
 
 @app.post("/api/history/resend")
@@ -654,13 +684,10 @@ async def api_history_resend(
     cfg = get_settings()
     if not user_id or not cfg.telegram_bot_token:
         raise HTTPException(status_code=400, detail="Chỉ hỗ trợ gửi lại qua Telegram khi mở từ trong Telegram.")
-    index = load_cache_index(cfg)
-    entry = index.get(req.cache_key)
-    if not isinstance(entry, dict):
-        raise HTTPException(status_code=404, detail="Không tìm thấy video trong kho lưu trữ.")
-    dp = Path(str(entry.get("docx_path") or ""))
-    if not dp.exists():
-        raise HTTPException(status_code=404, detail="File .docx không còn trên máy chủ. Hãy bấm Dịch lại (Force).")
+    try:
+        dp = ensure_dedup_docx(req.cache_key, cfg)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
     ok = TelegramAPI(cfg.telegram_bot_token).send_document(user_id, dp)
     if not ok:
         raise HTTPException(status_code=502, detail="Không gửi được file tới Telegram.")
@@ -694,6 +721,7 @@ async def api_translate(
                 "cache_key": dup.cache_key,
                 "title_vi": dup.title_vi,
                 "processed_at": dup.updated_at,
+                "has_article": dup.has_article,
                 "download_url": (
                     f"/api/files/{dup.docx_path.parent.name}/{urllib.parse.quote(dup.docx_path.name)}"
                     if dup.docx_path and dup.docx_path.exists()
@@ -1276,10 +1304,11 @@ def _process_telegram_message_sync(msg: Dict[str, Any], cfg: Settings) -> None:
                     return
             if dup is not None:
                 if resend:
-                    if dup.docx_path and dup.docx_path.exists():
-                        tg.send_document(chat_id, dup.docx_path)
-                    else:
-                        tg.send_message(chat_id, "⚠️ File cũ không còn trên container Cloud. Hãy dùng <code>/force &lt;link&gt;</code>.")
+                    try:
+                        dp = ensure_dedup_docx(dup.cache_key, cfg)
+                        tg.send_document(chat_id, dp)
+                    except FileNotFoundError:
+                        tg.send_message(chat_id, "⚠️ Bài cũ chưa có bản lưu toàn văn trên Cloud. Hãy dùng <code>/force &lt;link&gt;</code>.")
                 else:
                     tg.send_message(
                         chat_id,

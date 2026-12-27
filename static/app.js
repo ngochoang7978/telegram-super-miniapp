@@ -246,8 +246,8 @@
             <div class="item-title" style="margin:4px 0;">${esc(d.title_vi || shortUrl)}</div>
             <div class="item-meta"><code>${esc(d.video_id || "")}</code><span>${esc(d.processed_at || "")}</span></div>
             <div class="item-actions">
-              ${d.download_url ? `<a class="btn btn-primary btn-sm" href="${d.download_url}" target="_blank">${ICONS.download} Tải file cũ</a>` : ""}
-              ${d.download_url ? `<button class="btn btn-outline btn-sm" type="button" data-q-resend="${esc(d.cache_key)}">${ICONS.send} Gửi Telegram</button>` : ""}
+              <button class="btn btn-primary btn-sm" type="button" data-q-read="${esc(d.cache_key)}">${ICONS.doc} Đọc bài</button>
+              <button class="btn btn-outline btn-sm" type="button" data-q-resend="${esc(d.cache_key)}">${ICONS.send} Gửi Telegram</button>
               <button class="btn btn-soft-red btn-sm" type="button" data-q-force="${esc(item.localId)}">${ICONS.refresh} Dịch lại</button>
             </div>
           </div>`;
@@ -262,8 +262,9 @@
             </div>
             <div class="item-title" style="margin:4px 0;">${esc(r.title_vi || shortUrl)}</div>
             <div class="item-actions">
-              ${r.download_url ? `<a class="btn btn-primary btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
+              ${r.cache_key ? `<button class="btn btn-primary btn-sm" type="button" data-q-read="${esc(r.cache_key)}">${ICONS.doc} Đọc bài</button>` : ""}
               ${r.folder && r.filename ? `<button class="btn btn-outline btn-sm" type="button" data-q-send-folder="${esc(r.folder)}" data-q-send-file="${esc(r.filename)}">${ICONS.send} Gửi Telegram</button>` : ""}
+              ${r.download_url ? `<a class="btn btn-soft-red btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} .docx</a>` : ""}
             </div>
           </div>`;
       }
@@ -280,11 +281,14 @@
         </div>`;
     }).join("");
 
+    list.querySelectorAll("[data-q-read]").forEach((b) => {
+      b.addEventListener("click", () => openSavedArticleReader(b.dataset.qRead));
+    });
     list.querySelectorAll("[data-q-send-folder]").forEach((b) => {
       b.addEventListener("click", () => sendFileToTelegram(b.dataset.qSendFolder, b.dataset.qSendFile, b));
     });
     list.querySelectorAll("[data-q-resend]").forEach((b) => {
-      b.addEventListener("click", () => resendToTelegram(b.dataset.qResend));
+      b.addEventListener("click", () => resendToTelegram(b.dataset.qResend, b));
     });
     list.querySelectorAll("[data-q-force]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -967,6 +971,39 @@
     } catch (_) {}
   }
 
+  async function openSavedArticleReader(cacheKey) {
+    const modal = document.getElementById("reader-modal");
+    const titleEl = document.getElementById("reader-title");
+    const bodyEl = document.getElementById("reader-body");
+    const footEl = document.getElementById("reader-foot");
+    modal.classList.remove("hidden");
+    titleEl.textContent = "Đang tải bài viết...";
+    bodyEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang mở bài dịch...</b></div>`;
+    footEl.innerHTML = "";
+    try {
+      const a = await api(`/api/articles/${encodeURIComponent(cacheKey)}`);
+      titleEl.textContent = a.title_vi || cacheKey;
+      const cleanArticle = String(a.content_md || "").replace(/^#+\s*/gm, "").trim();
+      bodyEl.innerHTML = `
+        <div class="item-meta" style="margin-top:0;">
+          <span class="badge badge-red-soft">${esc((a.platform || "").toUpperCase())}</span>
+          ${a.author ? `<span>${esc(a.author)}</span>` : ""}
+          ${a.views ? `<span>${Number(a.views).toLocaleString()} view</span>` : ""}
+          ${a.url ? `<a href="${esc(a.url)}" target="_blank" style="color:var(--red);font-weight:700;">Link gốc</a>` : ""}
+        </div>
+        ${a.summary_vi ? `<div class="reader-summary-box"><b>Tóm tắt nội dung</b>${esc(a.summary_vi)}</div>` : ""}
+        <div class="reader-article">${esc(cleanArticle)}</div>`;
+      footEl.innerHTML = `
+        <button class="btn btn-outline btn-sm" id="btn-reader-copy" type="button">${ICONS.copy} Copy bài</button>
+        <button class="btn btn-primary btn-sm" id="btn-reader-resend" type="button">${ICONS.send} Gửi Telegram</button>`;
+      document.getElementById("btn-reader-copy").onclick = () => copyText(`${a.title_vi}\n\n${cleanArticle}`);
+      const sendB = document.getElementById("btn-reader-resend");
+      sendB.onclick = () => resendToTelegram(cacheKey, sendB);
+    } catch (err) {
+      bodyEl.innerHTML = `<div style="color:var(--red);">${esc(err.message)}</div>`;
+    }
+  }
+
   async function loadHistory() {
     const q = document.getElementById("history-search").value.trim();
     const plat = document.getElementById("history-platform").value;
@@ -981,25 +1018,32 @@
           </div>
           <div class="item-meta"><code>${esc(it.video_id)}</code><span>${esc(it.updated_at)}</span></div>
           <div class="item-actions">
-            ${it.download_url ? `<a class="btn btn-primary btn-sm" href="${it.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
-            ${it.has_file ? `<button class="btn btn-outline btn-sm" data-resend-key="${esc(it.cache_key)}">${ICONS.send} Telegram</button>` : ""}
+            <button class="btn btn-primary btn-sm" type="button" data-read-key="${esc(it.cache_key)}">${ICONS.doc} Đọc bài</button>
+            <button class="btn btn-outline btn-sm" type="button" data-resend-key="${esc(it.cache_key)}">${ICONS.send} Gửi Telegram</button>
+            ${it.download_url ? `<a class="btn btn-soft-red btn-sm" href="${it.download_url}" target="_blank">${ICONS.download} .docx</a>` : ""}
           </div>
         </div>`).join("") || `<div class="card">Chưa có video nào.</div>`;
+      list.querySelectorAll("[data-read-key]").forEach((b) => {
+        b.addEventListener("click", () => openSavedArticleReader(b.dataset.readKey));
+      });
       list.querySelectorAll("[data-resend-key]").forEach((b) => {
-        b.addEventListener("click", () => resendToTelegram(b.dataset.resendKey));
+        b.addEventListener("click", () => resendToTelegram(b.dataset.resendKey, b));
       });
     } catch (err) {
       document.getElementById("history-list").innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
     }
   }
 
-  async function resendToTelegram(cacheKey) {
+  async function resendToTelegram(cacheKey, btnEl = null) {
+    if (btnEl) btnEl.disabled = true;
     try {
       await api("/api/history/resend", { method: "POST", body: JSON.stringify({ cache_key: cacheKey }) });
       haptic("medium");
-      toast("Đã gửi vào Telegram!");
+      toast("Đã gửi file .docx vào Telegram!");
     } catch (err) {
       toast(`Lỗi: ${err.message}`);
+    } finally {
+      if (btnEl) btnEl.disabled = false;
     }
   }
 

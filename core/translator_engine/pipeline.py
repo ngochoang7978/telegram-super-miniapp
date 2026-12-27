@@ -115,6 +115,9 @@ def run_pipeline(
             )
             orig_title = video_data.title
             final_content_md = translated_md
+            meta_author = video_data.author
+            meta_views = video_data.views
+            meta_duration = video_data.duration_sec
         elif routed.platform == "douyin":
             if not cfg.gemini_api_key:
                 raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong file .env.")
@@ -135,6 +138,9 @@ def run_pipeline(
             build_social_video_docx(social_data, title_vi, content_md, method_label, docx_path, summary_vi=summary_vi)
             orig_title = social_data.title
             final_content_md = content_md
+            meta_author = social_data.author
+            meta_views = social_data.views
+            meta_duration = social_data.duration_sec
         else:
             print(f"[1/3] [{routed.platform.upper()}] Lấy phụ đề (hoặc audio siêu nhẹ): {routed.resolved_url}")
             social_data = collect_social_video(routed.platform, routed.resolved_url, routed.video_id, work_dir, settings=cfg)
@@ -155,8 +161,23 @@ def run_pipeline(
             build_social_video_docx(social_data, title_vi, content_md, method_label, docx_path, summary_vi=summary_vi)
             orig_title = social_data.title
             final_content_md = content_md
+            meta_author = social_data.author
+            meta_views = social_data.views
+            meta_duration = social_data.duration_sec
 
-        record_processed_video(routed, raw_input, orig_title, title_vi, docx_path, cfg)
+        record_processed_video(
+            routed,
+            raw_input,
+            orig_title,
+            title_vi,
+            docx_path,
+            cfg,
+            summary_vi=summary_vi,
+            content_md=final_content_md,
+            author=meta_author,
+            views=meta_views,
+            duration_sec=meta_duration,
+        )
         print(f"Hoàn tất! File kết quả: {docx_path}")
 
         return PipelineOutputs(

@@ -385,10 +385,11 @@ textarea:focus, input:focus, select:focus {
 .reader-body {
   flex: 1;
   overflow-y: auto;
-  padding: 14px;
-  font-size: 14px;
-  line-height: 1.65;
-  color: var(--text);
+  padding: 16px;
+  font-family: "Times New Roman", Times, "Noto Serif", Georgia, serif;
+  font-size: 15.5px;
+  line-height: 1.68;
+  color: #111827;
 }
 .reader-summary-box {
   background: var(--red-tint);
@@ -396,10 +397,15 @@ textarea:focus, input:focus, select:focus {
   border-radius: 8px;
   padding: 10px 12px;
   margin-bottom: 14px;
-  font-size: 13.2px;
+  font-family: "Times New Roman", Times, "Noto Serif", Georgia, serif;
+  font-size: 14.5px;
+  line-height: 1.55;
 }
 .reader-summary-box b { color: var(--red); display: block; margin-bottom: 3px; }
 .reader-article {
+  font-family: "Times New Roman", Times, "Noto Serif", Georgia, serif;
+  font-size: 15.5px;
+  line-height: 1.7;
   white-space: pre-wrap;
   word-break: break-word;
 }
