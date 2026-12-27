@@ -334,12 +334,16 @@ def _collect_via_iesdouyin_fast(
 
     size_mb = audio_file.stat().st_size / (1024 * 1024)
     print(f"      -> [Douyin tốc độ cao — đa luồng] {title[:55]} | Audio: {size_mb:.2f} MB ({audio_file.suffix})")
+    sec_uid = str(author_obj.get("sec_uid") or "").strip()
+    dy_uid = str(author_obj.get("uid") or author_obj.get("unique_id") or author_obj.get("short_id") or "").strip()
     return SocialVideoData(
         platform="Douyin",
         video_id=video_id,
         url=resolved_url,
         title=title,
         author=author,
+        channel_id=sec_uid or dy_uid,
+        channel_url=f"https://www.douyin.com/user/{sec_uid}" if sec_uid else "",
         pubdate_str=pub_str,
         duration_sec=duration_sec,
         views=int(stats.get("play_count") or 0),

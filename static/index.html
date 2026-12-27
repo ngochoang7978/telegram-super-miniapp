@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Lai Đặng - Về nhà lập nghiệp</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png?v=9" />
-  <link rel="apple-touch-icon" href="/static/logo.png?v=9" />
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=10" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=10" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-logo" src="/static/logo.png?v=9" alt="Logo" />
+      <img class="brand-logo" src="/static/logo.png?v=10" alt="Logo" />
       <div>
         <div class="topbar-title">Lai Đặng - Về nhà lập nghiệp</div>
         <div class="topbar-sub">Xây kênh · Quét kênh · Dịch Video</div>
@@ -203,10 +203,20 @@
         <div id="platform-stats" class="stats-grid"></div>
       </div>
 
+      <div class="subtab-row" id="lib-subtabs">
+        <button class="subtab active" type="button" data-libtab="channels">
+          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm-7 8a7 7 0 0 1 14 0H5z"/></svg>
+          <span>Theo kênh</span>
+        </button>
+        <button class="subtab" type="button" data-libtab="videos">
+          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M4 5a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2H4zm6 4.2 5.6 2.8L10 14.8V9.2z"/></svg>
+          <span>Theo video</span>
+        </button>
+      </div>
+
       <div class="card">
-        <div class="card-title" style="margin-bottom:8px;">Kho Video Đã Dịch</div>
         <div class="input-row-2">
-          <input id="history-search" type="text" placeholder="Tìm tiêu đề hoặc mã..." />
+          <input id="history-search" type="text" placeholder="Tìm kênh, tiêu đề hoặc mã..." />
           <select id="history-platform">
             <option value="">Tất cả</option>
             <option value="bilibili">Bilibili</option>
@@ -217,7 +227,8 @@
           </select>
         </div>
       </div>
-      <div id="history-list" class="list-stack"></div>
+      <div id="channels-list" class="list-stack"></div>
+      <div id="history-list" class="list-stack hidden"></div>
     </section>
   </main>
 
@@ -261,6 +272,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

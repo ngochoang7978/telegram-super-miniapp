@@ -46,6 +46,8 @@ class BilibiliVideoData:
     url: str
     title: str = ""
     author: str = ""
+    channel_id: str = ""
+    channel_url: str = ""
     duration_sec: int = 0
     pubdate: int = 0
     description: str = ""
@@ -264,11 +266,14 @@ def collect_bilibili_video(
                 "Hãy cập nhật secret BILIBILI_COOKIES_JSON (có SESSDATA) trong Hugging Face Space Settings."
             )
 
+        mid_str = str(owner.get("mid") or "").strip()
         data = BilibiliVideoData(
             video_id=bvid,
             url=f"https://www.bilibili.com/video/{bvid}/",
             title=str(info.get("title") or bvid).strip(),
             author=str(owner.get("name") or "Không rõ").strip(),
+            channel_id=mid_str,
+            channel_url=f"https://space.bilibili.com/{mid_str}" if mid_str else "",
             duration_sec=int(info.get("duration") or 0),
             pubdate=int(info.get("pubdate") or 0),
             description=str(info.get("desc") or "").strip(),

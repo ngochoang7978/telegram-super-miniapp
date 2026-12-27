@@ -34,6 +34,8 @@ class SocialVideoData:
     url: str
     title: str = ""
     author: str = ""
+    channel_id: str = ""
+    channel_url: str = ""
     duration_sec: int = 0
     pubdate_str: str = "Không rõ"
     description: str = ""
@@ -88,6 +90,18 @@ def collect_social_video(
     if info:
         data.title = str(info.get("title") or info.get("fulltitle") or video_id).strip()
         data.author = str(info.get("uploader") or info.get("channel") or info.get("creator") or "").strip()
+        data.channel_id = str(info.get("channel_id") or info.get("uploader_id") or "").strip()
+        ch_url = str(info.get("channel_url") or info.get("uploader_url") or "").strip()
+        if not ch_url and data.channel_id:
+            if platform == "youtube":
+                ch_url = (
+                    f"https://www.youtube.com/{data.channel_id}"
+                    if data.channel_id.startswith("@")
+                    else f"https://www.youtube.com/channel/{data.channel_id}"
+                )
+            elif platform == "tiktok":
+                ch_url = f"https://www.tiktok.com/@{data.channel_id.lstrip('@')}"
+        data.channel_url = ch_url
         data.duration_sec = int(info.get("duration") or 0)
         data.description = str(info.get("description") or "").strip()
         data.views = int(info.get("view_count") or 0)

@@ -116,6 +116,8 @@ def run_pipeline(
             orig_title = video_data.title
             final_content_md = translated_md
             meta_author = video_data.author
+            meta_channel_id = video_data.channel_id
+            meta_channel_url = video_data.channel_url
             meta_views = video_data.views
             meta_duration = video_data.duration_sec
         elif routed.platform == "douyin":
@@ -139,6 +141,8 @@ def run_pipeline(
             orig_title = social_data.title
             final_content_md = content_md
             meta_author = social_data.author
+            meta_channel_id = social_data.channel_id
+            meta_channel_url = social_data.channel_url
             meta_views = social_data.views
             meta_duration = social_data.duration_sec
         else:
@@ -162,6 +166,8 @@ def run_pipeline(
             orig_title = social_data.title
             final_content_md = content_md
             meta_author = social_data.author
+            meta_channel_id = social_data.channel_id
+            meta_channel_url = social_data.channel_url
             meta_views = social_data.views
             meta_duration = social_data.duration_sec
 
@@ -177,6 +183,8 @@ def run_pipeline(
             author=meta_author,
             views=meta_views,
             duration_sec=meta_duration,
+            channel_id=meta_channel_id,
+            channel_url=meta_channel_url,
         )
         print(f"Hoàn tất! File kết quả: {docx_path}")
 

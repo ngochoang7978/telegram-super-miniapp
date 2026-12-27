@@ -61,10 +61,13 @@ from core.translator_engine.dedup_store import (
     ensure_dedup_docx,
     find_duplicate_by_raw_text,
     find_duplicate_video,
+    get_channel_stats,
     get_dedup_stats,
     is_dedup_cloud_enabled,
     load_article_content,
     load_cache_index,
+    record_scanned_channel,
+    sync_channels_from_cloud,
     sync_dedup_from_cloud,
 )
 from core.translator_engine.pipeline import run_pipeline
@@ -288,6 +291,7 @@ async def lifespan(_app: FastAPI):
     _get_tiktok_db(cfg)
     sync_from_cloud(cfg)
     sync_dedup_from_cloud(cfg)
+    sync_channels_from_cloud(cfg)
     sync_proposals_from_cloud(cfg)
     if cfg.telegram_bot_token and cfg.space_url:
         TelegramAPI(cfg.telegram_bot_token).setup_webhook_and_menu(cfg.space_url, cfg.webhook_secret)
@@ -480,6 +484,31 @@ def _run_scan_job(
         xlsx_path = build_channel_excel(scan, cfg.outputs_dir)
 
         ch_id_display = scan.channel_id or (str(scan.mid) if scan.mid else "")
+        ch_url_save = channel_input.strip()
+        if not ch_url_save.startswith("http"):
+            if scan.platform == "bilibili" and ch_id_display:
+                ch_url_save = f"https://space.bilibili.com/{ch_id_display}"
+            elif scan.platform == "youtube" and ch_id_display:
+                ch_url_save = (
+                    f"https://www.youtube.com/{ch_id_display}"
+                    if ch_id_display.startswith("@")
+                    else f"https://www.youtube.com/channel/{ch_id_display}"
+                )
+            elif scan.platform == "tiktok" and ch_id_display:
+                ch_url_save = f"https://www.tiktok.com/@{ch_id_display.lstrip('@')}"
+            elif scan.platform == "facebook" and ch_id_display:
+                ch_url_save = f"https://www.facebook.com/{ch_id_display}/videos"
+        try:
+            record_scanned_channel(
+                settings=cfg,
+                platform=scan.platform,
+                channel_id=ch_id_display,
+                channel_name=scan.channel_name_vi or scan.channel_name,
+                channel_url=ch_url_save,
+                total_videos=len(scan.videos),
+            )
+        except Exception as rec_exc:
+            print(f"[ChannelStore] Warning recording scanned channel: {rec_exc}")
         videos_payload = [
             {
                 "bvid": v.bvid,
@@ -641,6 +670,8 @@ async def api_history(
             "platform": p_name or "bilibili",
             "video_id": str(v.get("video_id") or k),
             "title_vi": title_vi,
+            "channel_name": str(v.get("channel_name") or ""),
+            "channel_url": str(v.get("channel_url") or ""),
             "updated_at": str(v.get("updated_at") or ""),
             "has_file": exists,
             "has_article": bool(v.get("has_article")) or (cfg.outputs_dir / k / "article.json").exists(),
@@ -648,6 +679,25 @@ async def api_history(
         })
     rows.sort(key=lambda x: x["updated_at"], reverse=True)
     return {"total": len(rows), "items": rows[:limit]}
+
+
+@app.get("/api/channels")
+async def api_channels(
+    q: str = Query(default=""),
+    platform: str = Query(default=""),
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    data = get_channel_stats(cfg, q=q, platform=platform)
+    # URL-encode download_url filenames cleanly
+    for ch in data["channels"]:
+        for v in ch["videos"]:
+            if v.get("download_url"):
+                parts = v["download_url"].split("/")
+                if len(parts) >= 5:
+                    parts[-1] = urllib.parse.quote(parts[-1])
+                    v["download_url"] = "/".join(parts)
+    return data
 
 
 @app.get("/api/articles/{cache_key}")

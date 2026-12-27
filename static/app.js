@@ -17,6 +17,9 @@
     translateQueue: [],
     translateBtnState: "idle", // "idle" | "busy" | "done"
     slotJobs: {}, // slot_id -> {jobId, progress}
+    libMode: "channels", // "channels" | "videos"
+    openChannelKey: null,
+    channelsCache: [],
     topicsLoaded: false,
     topicsData: [],
     openTopicCode: null,
@@ -61,11 +64,12 @@
     return String(str || "").replace(/[&<>"']/g, (m) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[m]));
   }
 
-  async function copyText(text) {
+  async function copyText(text, customMsg = null) {
+    const msg = customMsg || `Đã copy: ${text}`;
     try {
       await navigator.clipboard.writeText(text);
       haptic("light");
-      toast(`Đã copy: ${text}`);
+      toast(msg);
     } catch (_) {
       const ta = document.createElement("textarea");
       ta.value = text;
@@ -73,7 +77,7 @@
       ta.style.opacity = "0";
       document.body.appendChild(ta);
       ta.select();
-      try { document.execCommand("copy"); haptic("light"); toast(`Đã copy: ${text}`); } catch (__) { toast(text); }
+      try { document.execCommand("copy"); haptic("light"); toast(msg); } catch (__) { toast(text); }
       document.body.removeChild(ta);
     }
   }
@@ -109,7 +113,7 @@
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
     if (name === "tiktok") loadTikTokPlan();
-    if (name === "library") { loadStatus(); loadHistory(); }
+    if (name === "library") { loadStatus(); loadLibraryView(); }
   }
   document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
 
@@ -942,15 +946,32 @@
 
   document.getElementById("topics-search").addEventListener("input", () => renderTopics());
 
-  document.querySelectorAll(".subtab").forEach((b) => {
+  document.querySelectorAll("#tab-tiktok .subtab").forEach((b) => {
     b.addEventListener("click", () => {
-      document.querySelectorAll(".subtab").forEach((x) => x.classList.toggle("active", x === b));
+      document.querySelectorAll("#tab-tiktok .subtab").forEach((x) => x.classList.toggle("active", x === b));
       const isSlots = b.dataset.subtab === "slots";
       document.getElementById("tiktok-slots-list").classList.toggle("hidden", !isSlots);
       document.getElementById("tiktok-topics-wrap").classList.toggle("hidden", isSlots);
       if (!isSlots) loadTopics();
     });
   });
+
+  document.querySelectorAll("#lib-subtabs .subtab").forEach((b) => {
+    b.addEventListener("click", () => {
+      haptic("light");
+      state.libMode = b.dataset.libtab || "channels";
+      document.querySelectorAll("#lib-subtabs .subtab").forEach((x) => x.classList.toggle("active", x === b));
+      const isCh = state.libMode === "channels";
+      document.getElementById("channels-list").classList.toggle("hidden", !isCh);
+      document.getElementById("history-list").classList.toggle("hidden", isCh);
+      loadLibraryView();
+    });
+  });
+
+  function loadLibraryView() {
+    if (state.libMode === "channels") loadChannels();
+    else loadHistory();
+  }
 
   // --- Tab 4: Library & System ---
   async function loadStatus() {
@@ -1004,6 +1025,110 @@
     }
   }
 
+  async function loadChannels() {
+    const q = document.getElementById("history-search").value.trim();
+    const plat = document.getElementById("history-platform").value;
+    const list = document.getElementById("channels-list");
+    try {
+      const data = await api(`/api/channels?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(plat)}`);
+      state.channelsCache = data.channels || [];
+      renderChannels();
+    } catch (err) {
+      list.innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
+    }
+  }
+
+  function renderChannels() {
+    const list = document.getElementById("channels-list");
+    if (!state.channelsCache.length) {
+      list.innerHTML = `<div class="card">Chưa có kênh nào được lưu.</div>`;
+      return;
+    }
+
+    list.innerHTML = state.channelsCache.map((ch) => {
+      const isOpen = state.openChannelKey === ch.channel_key;
+      const canScan = ch.channel_url && ["bilibili", "youtube", "tiktok", "facebook"].includes(ch.platform);
+
+      let bodyHtml = "";
+      if (isOpen) {
+        const vidRows = (ch.videos || []).map((v) => `
+          <div class="kw-row">
+            <div class="kw-text">
+              <div class="kw-zh" style="font-size:13.2px;">${esc(v.title_vi)}</div>
+              <div class="kw-vi"><code>${esc(v.video_id)}</code> · ${esc(v.updated_at)}</div>
+            </div>
+            <div class="kw-btns">
+              <button class="btn btn-primary btn-sm" type="button" data-ch-read="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.doc} Đọc</button>
+              <button class="btn btn-outline btn-sm" type="button" data-ch-resend="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.send} Tele</button>
+            </div>
+          </div>`).join("") || `<div style="padding:10px;text-align:center;color:var(--hint);font-size:12.2px;">Chưa có video nào dịch từ kênh này.</div>`;
+
+        bodyHtml = `
+          <div class="topic-body">
+            ${ch.channel_url ? `
+              <div class="item-actions" style="margin-bottom:9px;">
+                <button class="btn btn-outline btn-sm" type="button" data-ch-copy="${esc(ch.channel_url)}">${ICONS.copy} Copy link kênh</button>
+                <a class="btn btn-soft-red btn-sm" href="${esc(ch.channel_url)}" target="_blank">${ICONS.link} Mở kênh</a>
+                ${canScan ? `<button class="btn btn-primary btn-sm" type="button" data-ch-scan-url="${esc(ch.channel_url)}" data-ch-scan-plat="${esc(ch.platform)}">${ICONS.play} Quét kênh</button>` : ""}
+              </div>` : ""}
+            <div class="kw-table">${vidRows}</div>
+          </div>`;
+      }
+
+      return `
+        <div class="topic-card ${isOpen ? "open" : ""}">
+          <button class="topic-head" type="button" data-toggle-ch="${esc(ch.channel_key)}" data-toggle-ch-url="${esc(ch.channel_url || "")}">
+            <div class="topic-head-left">
+              <div class="topic-head-title">${esc(ch.channel_name)}</div>
+              <div class="topic-head-badges">
+                <span class="badge badge-red-soft">${esc(ch.platform.toUpperCase())}</span>
+                <span class="badge badge-ok">${ch.downloaded_count} video đã tải</span>
+                ${ch.total_videos_scanned ? `<span class="badge badge-muted">Quét: ${ch.total_videos_scanned}</span>` : ""}
+              </div>
+            </div>
+            <span class="topic-chevron">${ICONS.chev}</span>
+          </button>
+          ${bodyHtml}
+        </div>`;
+    }).join("");
+
+    // Tapping a channel header BOTH auto-copies channel URL AND toggles the video list!
+    list.querySelectorAll("[data-toggle-ch]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.toggleCh;
+        const url = btn.dataset.toggleChUrl || "";
+        if (url) {
+          copyText(url, `Đã copy link kênh!`);
+        } else {
+          haptic("light");
+        }
+        state.openChannelKey = state.openChannelKey === key ? null : key;
+        renderChannels();
+      });
+    });
+
+    list.querySelectorAll("[data-ch-copy]").forEach((b) => {
+      b.addEventListener("click", () => copyText(b.dataset.chCopy, "Đã copy link kênh!"));
+    });
+    list.querySelectorAll("[data-ch-read]").forEach((b) => {
+      b.addEventListener("click", () => openSavedArticleReader(b.dataset.chRead));
+    });
+    list.querySelectorAll("[data-ch-resend]").forEach((b) => {
+      b.addEventListener("click", () => resendToTelegram(b.dataset.chResend, b));
+    });
+    list.querySelectorAll("[data-ch-scan-url]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const u = b.dataset.chScanUrl;
+        const p = b.dataset.chScanPlat || "auto";
+        switchTab("scan");
+        document.getElementById("channel-input").value = u;
+        state.scanPlatform = p;
+        document.querySelectorAll("#scan-plat-pills .plat-pill").forEach((x) => x.classList.toggle("active", x.dataset.splat === p));
+        document.getElementById("btn-scan").click();
+      });
+    });
+  }
+
   async function loadHistory() {
     const q = document.getElementById("history-search").value.trim();
     const plat = document.getElementById("history-platform").value;
@@ -1016,7 +1141,11 @@
             <div class="item-title">${esc(it.title_vi)}</div>
             <span class="badge badge-red-soft">${esc(it.platform.toUpperCase())}</span>
           </div>
-          <div class="item-meta"><code>${esc(it.video_id)}</code><span>${esc(it.updated_at)}</span></div>
+          <div class="item-meta">
+            ${it.channel_name ? `<span style="font-weight:600;color:var(--text);">${esc(it.channel_name)}</span>` : ""}
+            <code>${esc(it.video_id)}</code>
+            <span>${esc(it.updated_at)}</span>
+          </div>
           <div class="item-actions">
             <button class="btn btn-primary btn-sm" type="button" data-read-key="${esc(it.cache_key)}">${ICONS.doc} Đọc bài</button>
             <button class="btn btn-outline btn-sm" type="button" data-resend-key="${esc(it.cache_key)}">${ICONS.send} Gửi Telegram</button>
@@ -1047,8 +1176,8 @@
     }
   }
 
-  document.getElementById("history-search").addEventListener("input", () => loadHistory());
-  document.getElementById("history-platform").addEventListener("change", () => loadHistory());
+  document.getElementById("history-search").addEventListener("input", () => loadLibraryView());
+  document.getElementById("history-platform").addEventListener("change", () => loadLibraryView());
 
   loadStatus();
   loadTikTokPlan();

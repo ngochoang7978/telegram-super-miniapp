@@ -51,12 +51,16 @@ _TRACKING_PARAMS = {
 }
 
 _DEDUP_CLOUD_FILE = "dedup_registry.json"
+_CHANNELS_CLOUD_FILE = "channels_registry.json"
 _LOCK = threading.RLock()
 _MEM_OUTPUTS_DIR: Optional[Path] = None
 _MEM_INDEX: Dict[str, Any] = {}
 _MEM_ALIASES: Dict[str, str] = {}
+_MEM_CHANNELS: Dict[str, Dict[str, Any]] = {}
 _SYNC_IN_FLIGHT = False
 _SYNC_PENDING = False
+_CH_SYNC_IN_FLIGHT = False
+_CH_SYNC_PENDING = False
 
 
 @dataclass(frozen=True)
@@ -82,6 +86,10 @@ def _cache_index_path(settings: Settings) -> Path:
 
 def _alias_index_path(settings: Settings) -> Path:
     return settings.outputs_dir / "url_aliases.json"
+
+
+def _channels_index_path(settings: Settings) -> Path:
+    return settings.outputs_dir / "channels_index.json"
 
 
 def _gh_headers(token: str) -> Dict[str, str]:
@@ -115,7 +123,7 @@ def _write_disk_json(path: Path, payload: Dict[str, Any]) -> None:
 
 
 def _ensure_mem_loaded(settings: Settings) -> None:
-    global _MEM_OUTPUTS_DIR, _MEM_INDEX, _MEM_ALIASES
+    global _MEM_OUTPUTS_DIR, _MEM_INDEX, _MEM_ALIASES, _MEM_CHANNELS
     out_dir = settings.outputs_dir.resolve()
     with _LOCK:
         if _MEM_OUTPUTS_DIR == out_dir:
@@ -123,6 +131,8 @@ def _ensure_mem_loaded(settings: Settings) -> None:
         _MEM_INDEX = _read_disk_json(_cache_index_path(settings))
         raw_aliases = _read_disk_json(_alias_index_path(settings))
         _MEM_ALIASES = {str(k): str(v) for k, v in raw_aliases.items()}
+        raw_channels = _read_disk_json(_channels_index_path(settings))
+        _MEM_CHANNELS = {str(k): v for k, v in raw_channels.items() if isinstance(v, dict)}
         _MEM_OUTPUTS_DIR = out_dir
 
 
@@ -197,6 +207,9 @@ def _push_dedup_snapshot_sync(settings: Settings) -> bool:
                 "resolved_url": str(v.get("resolved_url") or ""),
                 "title": str(v.get("title") or "")[:160],
                 "title_vi": str(v.get("title_vi") or "")[:160],
+                "channel_id": str(v.get("channel_id") or "")[:80],
+                "channel_name": str(v.get("channel_name") or "")[:100],
+                "channel_url": str(v.get("channel_url") or "")[:200],
                 "updated_at": str(v.get("updated_at") or ""),
                 "has_article": bool(v.get("has_article")),
             }
@@ -597,11 +610,19 @@ def record_processed_video(
     author: str = "",
     views: int = 0,
     duration_sec: int = 0,
+    channel_id: str = "",
+    channel_url: str = "",
 ) -> None:
-    """Persist processed video into RAM, disk, and permanent private GitHub Cloud registry + article file."""
+    """Persist processed video into RAM, disk, and permanent private GitHub Cloud registry + article + channel."""
     _ensure_mem_loaded(settings)
     now_s = _now_str(settings.timezone_offset_hours)
     has_art = bool((content_md or "").strip())
+    ch_name = (author or "").strip()
+    if ch_name.lower() in ("", "không rõ", "unknown", "none"):
+        ch_name = ""
+    ch_id = (channel_id or "").strip()
+    ch_url = (channel_url or "").strip()
+
     with _LOCK:
         _MEM_INDEX[routed.cache_key] = {
             "platform": routed.platform,
@@ -609,12 +630,25 @@ def record_processed_video(
             "resolved_url": routed.resolved_url,
             "title": orig_title,
             "title_vi": title_vi,
+            "channel_id": ch_id,
+            "channel_name": ch_name,
+            "channel_url": ch_url,
             "docx_path": str(docx_path),
             "updated_at": now_s,
             "has_article": has_art,
         }
         _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
     _register_aliases_for_key(raw_text, routed.resolved_url, routed.cache_key, settings, sync_cloud=False)
+    if ch_name or ch_id or ch_url:
+        _upsert_channel_record(
+            settings=settings,
+            platform=routed.platform,
+            channel_id=ch_id,
+            channel_name=ch_name or ch_id,
+            channel_url=ch_url,
+            total_videos_scanned=0,
+            now_s=now_s,
+        )
     if has_art:
         save_article_content(
             routed.cache_key,
@@ -623,7 +657,9 @@ def record_processed_video(
                 "platform": routed.platform,
                 "video_id": routed.video_id,
                 "url": routed.resolved_url,
-                "author": author,
+                "author": ch_name,
+                "channel_id": ch_id,
+                "channel_url": ch_url,
                 "views": int(views or 0),
                 "duration_sec": int(duration_sec or 0),
                 "title": orig_title,
@@ -635,6 +671,266 @@ def record_processed_video(
             settings,
         )
     _schedule_cloud_sync(settings)
+
+
+# ---------------------------------------------------------------------------
+# Permanent Cloud-synced Channel Directory & Per-Channel Video Aggregation
+# ---------------------------------------------------------------------------
+def _make_channel_key(platform: str, channel_id: str, channel_name: str, channel_url: str) -> str:
+    p = (platform or "other").strip().lower()
+    ident = (channel_id or "").strip().lower()
+    if not ident and channel_url:
+        ident = normalize_url_for_dedup(channel_url).lower()
+    if not ident and channel_name:
+        ident = re.sub(r"\s+", " ", channel_name.strip().lower())
+    return f"{p}::{ident or 'unknown'}"
+
+
+def _push_channels_sync(settings: Settings) -> bool:
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if not token or not repo:
+        return False
+    with _LOCK:
+        snap = dict(_MEM_CHANNELS)
+    body = json.dumps({"version": 1, "channels": snap}, ensure_ascii=False, separators=(",", ":"))
+    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    url = f"https://api.github.com/repos/{repo}/contents/{_CHANNELS_CLOUD_FILE}"
+    for attempt in range(2):
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
+                sha = None
+                gr = c.get(url)
+                if gr.status_code == 200:
+                    sha = gr.json().get("sha")
+                payload: Dict[str, Any] = {"message": f"Sync channels ({len(snap)})", "content": b64}
+                if sha:
+                    payload["sha"] = sha
+                pr = c.put(url, json=payload)
+                if pr.status_code in (200, 201):
+                    return True
+                if pr.status_code == 409 and attempt == 0:
+                    continue
+                return False
+        except Exception as exc:
+            print(f"[ChannelStore] Cloud sync error: {exc}")
+            return False
+    return False
+
+
+def _schedule_channels_sync(settings: Settings) -> None:
+    global _CH_SYNC_IN_FLIGHT, _CH_SYNC_PENDING
+    if not is_dedup_cloud_enabled(settings):
+        return
+    with _LOCK:
+        if _CH_SYNC_IN_FLIGHT:
+            _CH_SYNC_PENDING = True
+            return
+        _CH_SYNC_IN_FLIGHT = True
+
+    def _worker() -> None:
+        global _CH_SYNC_IN_FLIGHT, _CH_SYNC_PENDING
+        try:
+            while True:
+                _push_channels_sync(settings)
+                with _LOCK:
+                    if _CH_SYNC_PENDING:
+                        _CH_SYNC_PENDING = False
+                        continue
+                    _CH_SYNC_IN_FLIGHT = False
+                    break
+        except Exception:
+            with _LOCK:
+                _CH_SYNC_IN_FLIGHT = False
+                _CH_SYNC_PENDING = False
+
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def sync_channels_from_cloud(settings: Settings) -> int:
+    """Pull channels_registry.json from private GitHub repo on startup."""
+    _ensure_mem_loaded(settings)
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    cloud_ch: Dict[str, Dict[str, Any]] = {}
+    if token and repo:
+        url = f"https://api.github.com/repos/{repo}/contents/{_CHANNELS_CLOUD_FILE}"
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=15.0) as c:
+                r = c.get(url)
+                if r.status_code == 200:
+                    b64 = r.json().get("content", "")
+                    if b64:
+                        parsed = json.loads(base64.b64decode(b64).decode("utf-8"))
+                        ch = parsed.get("channels", {}) if isinstance(parsed, dict) else {}
+                        if isinstance(ch, dict):
+                            cloud_ch = {str(k): v for k, v in ch.items() if isinstance(v, dict)}
+                    print(f"[ChannelStore] Synced {len(cloud_ch)} channels from Cloud ({repo})")
+        except Exception as exc:
+            print(f"[ChannelStore] Warning reading Cloud channels: {exc}")
+
+    with _LOCK:
+        for k, v in cloud_ch.items():
+            if k not in _MEM_CHANNELS:
+                _MEM_CHANNELS[k] = dict(v)
+        _write_disk_json(_channels_index_path(settings), _MEM_CHANNELS)
+        return len(_MEM_CHANNELS)
+
+
+def _upsert_channel_record(
+    settings: Settings,
+    platform: str,
+    channel_id: str,
+    channel_name: str,
+    channel_url: str,
+    total_videos_scanned: int = 0,
+    now_s: str = "",
+) -> str:
+    _ensure_mem_loaded(settings)
+    p = (platform or "other").strip().lower()
+    key = _make_channel_key(p, channel_id, channel_name, channel_url)
+    ts = now_s or _now_str(settings.timezone_offset_hours)
+    with _LOCK:
+        cur = _MEM_CHANNELS.get(key) or {}
+        _MEM_CHANNELS[key] = {
+            "channel_key": key,
+            "platform": p,
+            "channel_id": (channel_id or cur.get("channel_id") or "").strip(),
+            "channel_name": (channel_name or cur.get("channel_name") or channel_id or "Chưa rõ kênh").strip(),
+            "channel_url": (channel_url or cur.get("channel_url") or "").strip(),
+            "total_videos_scanned": max(int(total_videos_scanned or 0), int(cur.get("total_videos_scanned") or 0)),
+            "updated_at": ts,
+        }
+        _write_disk_json(_channels_index_path(settings), _MEM_CHANNELS)
+    _schedule_channels_sync(settings)
+    return key
+
+
+def record_scanned_channel(
+    settings: Settings,
+    platform: str,
+    channel_id: str,
+    channel_name: str,
+    channel_url: str,
+    total_videos: int,
+) -> str:
+    """Persist a scanned channel into the permanent Cloud Channel Directory."""
+    return _upsert_channel_record(
+        settings=settings,
+        platform=platform,
+        channel_id=channel_id,
+        channel_name=channel_name,
+        channel_url=channel_url,
+        total_videos_scanned=total_videos,
+    )
+
+
+def get_channel_stats(
+    settings: Settings,
+    q: str = "",
+    platform: str = "",
+) -> Dict[str, Any]:
+    """Group all downloaded videos by channel + merge saved scanned channels, sorted by downloaded count DESC."""
+    _ensure_mem_loaded(settings)
+    ql = (q or "").strip().lower()
+    pl = (platform or "").strip().lower()
+
+    groups: Dict[str, Dict[str, Any]] = {}
+    with _LOCK:
+        # 1. Seed with saved scanned/recorded channels
+        for ck, info in _MEM_CHANNELS.items():
+            p = str(info.get("platform") or "other").lower()
+            if pl and p != pl:
+                continue
+            groups[ck] = {
+                "channel_key": ck,
+                "platform": p,
+                "channel_id": str(info.get("channel_id") or ""),
+                "channel_name": str(info.get("channel_name") or "Chưa rõ kênh"),
+                "channel_url": str(info.get("channel_url") or ""),
+                "total_videos_scanned": int(info.get("total_videos_scanned") or 0),
+                "last_updated": str(info.get("updated_at") or ""),
+                "videos": [],
+            }
+
+        # 2. Aggregate all downloaded/translated videos into their channel bucket
+        total_dl = 0
+        for cache_key, entry in _MEM_INDEX.items():
+            if not isinstance(entry, dict):
+                continue
+            p, vid = _infer_platform(cache_key, entry)
+            if pl and p != pl:
+                continue
+            total_dl += 1
+            ch_id = str(entry.get("channel_id") or "").strip()
+            ch_name = str(entry.get("channel_name") or "").strip()
+            ch_url = str(entry.get("channel_url") or "").strip()
+            ck = _make_channel_key(p, ch_id, ch_name, ch_url) if (ch_id or ch_name or ch_url) else f"{p}::unknown"
+
+            grp = groups.get(ck)
+            if grp is None:
+                grp = {
+                    "channel_key": ck,
+                    "platform": p,
+                    "channel_id": ch_id,
+                    "channel_name": ch_name or (f"Chưa rõ kênh ({p.upper()})"),
+                    "channel_url": ch_url,
+                    "total_videos_scanned": 0,
+                    "last_updated": str(entry.get("updated_at") or ""),
+                    "videos": [],
+                }
+                groups[ck] = grp
+            else:
+                if ch_url and not grp["channel_url"]:
+                    grp["channel_url"] = ch_url
+                if ch_name and grp["channel_name"].startswith("Chưa rõ"):
+                    grp["channel_name"] = ch_name
+                if str(entry.get("updated_at") or "") > grp["last_updated"]:
+                    grp["last_updated"] = str(entry.get("updated_at") or "")
+
+            raw_p = str(entry.get("docx_path") or "")
+            dp = Path(raw_p) if raw_p else None
+            exists = bool(dp and dp.exists())
+            grp["videos"].append({
+                "cache_key": cache_key,
+                "video_id": vid,
+                "title_vi": str(entry.get("title_vi") or entry.get("title") or cache_key),
+                "updated_at": str(entry.get("updated_at") or ""),
+                "has_file": exists,
+                "download_url": f"/api/files/{dp.parent.name}/{dp.name}" if exists and dp else "",
+            })
+
+    rows: List[Dict[str, Any]] = []
+    for grp in groups.values():
+        grp["videos"].sort(key=lambda x: x["updated_at"], reverse=True)
+        grp["downloaded_count"] = len(grp["videos"])
+        if ql:
+            name_hit = ql in grp["channel_name"].lower() or ql in grp["channel_id"].lower()
+            vid_hit = any(ql in v["title_vi"].lower() for v in grp["videos"])
+            if not (name_hit or vid_hit):
+                continue
+        rows.append(grp)
+
+    # Sort: channels with most downloaded videos first, then most recently updated (put unknown buckets last)
+    rows.sort(
+        key=lambda g: (
+            1 if g["channel_key"].endswith("::unknown") else 0,
+            -g["downloaded_count"],
+            -g["total_videos_scanned"],
+            g["last_updated"],
+        ),
+        reverse=False,
+    )
+    # Re-sort cleanly with descending last_updated for ties
+    rows.sort(key=lambda g: g["last_updated"], reverse=True)
+    rows.sort(key=lambda g: g["downloaded_count"], reverse=True)
+    rows.sort(key=lambda g: 1 if g["channel_key"].endswith("::unknown") else 0)
+
+    return {
+        "total_channels": len(rows),
+        "total_downloaded_videos": total_dl,
+        "channels": rows,
+    }
 
 
 def get_dedup_stats(settings: Settings) -> Tuple[int, Dict[str, int], List[DuplicateRecord]]:
