@@ -251,6 +251,23 @@ textarea:focus, input:focus, select:focus {
 .scan-header, .planner-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
 .week-nav { display: flex; gap: 5px; align-items: center; }
 
+.queue-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 2px 2px 8px;
+}
+.queue-title {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ink-icon);
+}
+.btn-done-state {
+  background: #15803D !important;
+  box-shadow: 0 3px 10px rgba(21, 128, 61, 0.28) !important;
+}
+
 /* Pace Selector */
 .pace-row {
   display: flex;

@@ -50,7 +50,9 @@ from core.translator_engine.dedup_store import (
     find_duplicate_by_raw_text,
     find_duplicate_video,
     get_dedup_stats,
+    is_dedup_cloud_enabled,
     load_cache_index,
+    sync_dedup_from_cloud,
 )
 from core.translator_engine.pipeline import run_pipeline
 from core.translator_engine.url_router import route_video_input
@@ -61,18 +63,19 @@ from core.translator_engine.url_router import route_video_input
 # ---------------------------------------------------------------------------
 _JOBS_LOCK = threading.Lock()
 _JOBS: Dict[str, Dict[str, Any]] = {}
-_EXECUTOR = ThreadPoolExecutor(max_workers=3)
+_EXECUTOR = ThreadPoolExecutor(max_workers=4)
+_TRANSLATE_EXECUTOR = ThreadPoolExecutor(max_workers=2)
 
 _BILI_CHANNEL_RE = re.compile(r"space\.bilibili\.com/(\d+)|^\s*(\d{5,12})\s*$", re.IGNORECASE)
 
 
-def _create_job(kind: str, label: str, user_id: Optional[int] = None) -> str:
+def _create_job(kind: str, label: str, user_id: Optional[int] = None, initial_status: str = "running") -> str:
     jid = uuid.uuid4().hex[:12]
     with _JOBS_LOCK:
         # Keep memory tidy: drop finished jobs older than 1 hour if > 80 jobs
         if len(_JOBS) > 80:
             cutoff = time.time() - 3600
-            stale = [k for k, v in _JOBS.items() if v.get("status") != "running" and v.get("updated_ts", 0) < cutoff]
+            stale = [k for k, v in _JOBS.items() if v.get("status") not in ("running", "queued") and v.get("updated_ts", 0) < cutoff]
             for k in stale[:40]:
                 _JOBS.pop(k, None)
         _JOBS[jid] = {
@@ -80,8 +83,8 @@ def _create_job(kind: str, label: str, user_id: Optional[int] = None) -> str:
             "kind": kind,
             "label": label,
             "user_id": user_id,
-            "status": "running",
-            "progress": "Đang khởi tạo...",
+            "status": initial_status,
+            "progress": "Đang chờ..." if initial_status == "queued" else "Đang khởi tạo...",
             "created_ts": time.time(),
             "updated_ts": time.time(),
             "result": None,
@@ -271,6 +274,7 @@ async def lifespan(_app: FastAPI):
     cfg = get_settings()
     _get_tiktok_db(cfg)
     sync_from_cloud(cfg)
+    sync_dedup_from_cloud(cfg)
     if cfg.telegram_bot_token and cfg.space_url:
         TelegramAPI(cfg.telegram_bot_token).setup_webhook_and_menu(cfg.space_url, cfg.webhook_secret)
     else:
@@ -344,7 +348,7 @@ def _run_translate_job(
     cfg = get_settings()
     tg = TelegramAPI(cfg.telegram_bot_token) if (cfg.telegram_bot_token and chat_id) else None
     try:
-        _update_job(job_id, progress="Đang lấy phụ đề / âm thanh & dịch nội dung 100%...")
+        _update_job(job_id, status="running", progress="Đang lấy phụ đề / âm thanh & dịch...")
         out = run_pipeline(raw_url, cfg, force=force, clean_vi=clean_vi)
 
         if out.skipped_duplicate:
@@ -546,6 +550,7 @@ async def health_check() -> Dict[str, Any]:
         "gemini_ready": bool(cfg.gemini_api_key),
         "groq_ready": bool(cfg.groq_api_key),
         "bilibili_cookies_ready": cfg.bilibili_cookies_file.exists(),
+        "dedup_cloud_ready": is_dedup_cloud_enabled(cfg),
         "dedup_total": total,
         "dedup_by_platform": by_plat,
     }
@@ -580,6 +585,7 @@ async def api_status(user_id: Optional[int] = Depends(require_authorized_user)) 
         "groq_ready": bool(cfg.groq_api_key),
         "bilibili_cookies_ready": cfg.bilibili_cookies_file.exists(),
         "youtube_cookies_ready": cfg.youtube_cookies_file.exists(),
+        "dedup_cloud_ready": is_dedup_cloud_enabled(cfg),
         "dedup_total": total,
         "dedup_by_platform": by_plat,
         "recent": recent_items,
@@ -684,10 +690,10 @@ async def api_translate(
         except ValueError as err:
             raise HTTPException(status_code=400, detail=str(err)) from err
 
-    jid = _create_job("translate", raw_url[:80], user_id=user_id)
+    jid = _create_job("translate", raw_url[:80], user_id=user_id, initial_status="queued")
     target_chat = user_id if (req.send_to_telegram and user_id) else None
-    _EXECUTOR.submit(_run_translate_job, jid, raw_url, req.force, req.clean_vi, target_chat, 0)
-    return {"status": "running", "job_id": jid}
+    _TRANSLATE_EXECUTOR.submit(_run_translate_job, jid, raw_url, req.force, req.clean_vi, target_chat, 0)
+    return {"status": "queued", "job_id": jid}
 
 
 @app.post("/api/scan")

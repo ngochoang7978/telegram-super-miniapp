@@ -14,6 +14,8 @@
     weekOffset: 0,
     scanPlatform: "auto",
     scannedVideos: [],
+    translateQueue: [],
+    translateBtnState: "idle", // "idle" | "busy" | "done"
     topicsLoaded: false,
     topicsData: [],
     openTopicCode: null,
@@ -36,6 +38,7 @@
     shield: '<svg class="ic-sm" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 4 5v6c0 5.55 3.84 10.74 8 12 4.16-1.26 8-6.45 8-12V5l-8-3z"/></svg>',
     chev: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6 1.4-1.4z"/></svg>',
     spark: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>',
+    bolt: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>',
     plus: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7V4z"/></svg>',
     trash: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12l-1 14H7L6 7zm3-3h6l1 2H8l1-2z"/></svg>',
   };
@@ -114,6 +117,10 @@
     if (!clean) { toast("Bộ nhớ tạm đang trống."); return; }
     const el = document.getElementById("video-url");
     el.value = clean;
+    if (state.translateBtnState === "done") {
+      state.translateBtnState = "idle";
+      updateTranslateButton();
+    }
     haptic("light");
     toast("Đã dán link!");
   }
@@ -159,21 +166,180 @@
     }
   }
 
+  function updateTranslateButton() {
+    const btn = document.getElementById("btn-translate");
+    if (!btn) return;
+    const activeCount = state.translateQueue.filter((x) =>
+      x.status === "submitting" || x.status === "queued" || x.status === "running"
+    ).length;
+
+    if (activeCount > 0) {
+      state.translateBtnState = "busy";
+      btn.classList.remove("btn-done-state");
+      btn.innerHTML = `<span class="spinner spinner-white"></span><span>Dịch</span>`;
+    } else if (state.translateBtnState === "busy" || state.translateBtnState === "done") {
+      state.translateBtnState = "done";
+      btn.classList.add("btn-done-state");
+      btn.innerHTML = `${ICONS.check}<span>Dịch</span>`;
+    } else {
+      btn.classList.remove("btn-done-state");
+      btn.innerHTML = `${ICONS.bolt}<span>Dịch</span>`;
+    }
+  }
+
+  document.getElementById("video-url").addEventListener("input", () => {
+    if (state.translateBtnState === "done") {
+      state.translateBtnState = "idle";
+      updateTranslateButton();
+    }
+  });
+
+  function renderTranslateQueue() {
+    const wrap = document.getElementById("translate-queue-wrap");
+    const list = document.getElementById("translate-queue-list");
+    const titleEl = document.getElementById("translate-queue-title");
+    if (!state.translateQueue.length) {
+      wrap.classList.add("hidden");
+      updateTranslateButton();
+      return;
+    }
+
+    wrap.classList.remove("hidden");
+    const activeCount = state.translateQueue.filter((x) =>
+      x.status === "submitting" || x.status === "queued" || x.status === "running"
+    ).length;
+    titleEl.textContent = activeCount > 0
+      ? `Danh sách chờ dịch (${activeCount} đang xử lý / ${state.translateQueue.length})`
+      : `Danh sách dịch (${state.translateQueue.length})`;
+
+    list.innerHTML = state.translateQueue.map((item) => {
+      const shortUrl = item.url.length > 72 ? item.url.slice(0, 72) + "…" : item.url;
+      if (item.status === "submitting" || item.status === "queued") {
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-muted">ĐANG CHỜ</span>
+            </div>
+            <div class="item-meta" style="margin:2px 0 0;word-break:break-all;">${esc(shortUrl)}</div>
+          </div>`;
+      }
+      if (item.status === "running") {
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-red-soft">ĐANG DỊCH</span>
+            </div>
+            <div class="item-meta" style="margin:2px 0 0;word-break:break-all;">${esc(shortUrl)}</div>
+            <div class="card-sub" style="margin-top:4px;">${esc(item.progress || "Đang xử lý...")}</div>
+          </div>`;
+      }
+      if (item.status === "duplicate") {
+        const d = item.dup || {};
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-warn">${ICONS.alert} ĐÃ TRÙNG</span>
+              <span class="badge badge-red-soft">${esc((d.platform || "").toUpperCase())}</span>
+            </div>
+            <div class="item-title" style="margin:4px 0;">${esc(d.title_vi || shortUrl)}</div>
+            <div class="item-meta"><code>${esc(d.video_id || "")}</code><span>${esc(d.processed_at || "")}</span></div>
+            <div class="item-actions">
+              ${d.download_url ? `<a class="btn btn-primary btn-sm" href="${d.download_url}" target="_blank">${ICONS.download} Tải file cũ</a>` : ""}
+              ${d.download_url ? `<button class="btn btn-outline btn-sm" type="button" data-q-resend="${esc(d.cache_key)}">${ICONS.send} Gửi Telegram</button>` : ""}
+              <button class="btn btn-soft-red btn-sm" type="button" data-q-force="${esc(item.localId)}">${ICONS.refresh} Dịch lại</button>
+            </div>
+          </div>`;
+      }
+      if (item.status === "done") {
+        const r = item.result || {};
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-ok">${ICONS.check} HOÀN TẤT</span>
+              <span class="badge badge-red">${esc((r.platform || "").toUpperCase())}</span>
+            </div>
+            <div class="item-title" style="margin:4px 0;">${esc(r.title_vi || shortUrl)}</div>
+            <div class="item-actions">
+              ${r.download_url ? `<a class="btn btn-primary btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
+              ${r.folder && r.filename ? `<button class="btn btn-outline btn-sm" type="button" data-q-send-folder="${esc(r.folder)}" data-q-send-file="${esc(r.filename)}">${ICONS.send} Gửi Telegram</button>` : ""}
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="item-card">
+          <div class="item-top">
+            <span class="badge badge-err">${ICONS.alert} LỖI</span>
+          </div>
+          <div class="item-meta" style="margin:2px 0 4px;word-break:break-all;">${esc(shortUrl)}</div>
+          <div class="card-sub" style="color:var(--red);margin-bottom:8px;">${esc(item.error || "Có lỗi xảy ra")}</div>
+          <div class="item-actions">
+            <button class="btn btn-soft-red btn-sm" type="button" data-q-retry="${esc(item.localId)}">${ICONS.refresh} Thử lại</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    list.querySelectorAll("[data-q-send-folder]").forEach((b) => {
+      b.addEventListener("click", () => sendFileToTelegram(b.dataset.qSendFolder, b.dataset.qSendFile, b));
+    });
+    list.querySelectorAll("[data-q-resend]").forEach((b) => {
+      b.addEventListener("click", () => resendToTelegram(b.dataset.qResend));
+    });
+    list.querySelectorAll("[data-q-force]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const it = state.translateQueue.find((x) => x.localId === b.dataset.qForce);
+        if (it) {
+          state.translateQueue = state.translateQueue.filter((x) => x.localId !== it.localId);
+          startTranslate(it.url, true);
+        }
+      });
+    });
+    list.querySelectorAll("[data-q-retry]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const it = state.translateQueue.find((x) => x.localId === b.dataset.qRetry);
+        if (it) {
+          state.translateQueue = state.translateQueue.filter((x) => x.localId !== it.localId);
+          startTranslate(it.url, it.force);
+        }
+      });
+    });
+
+    updateTranslateButton();
+  }
+
+  document.getElementById("btn-clear-queue").addEventListener("click", () => {
+    state.translateQueue = state.translateQueue.filter((x) =>
+      x.status === "submitting" || x.status === "queued" || x.status === "running"
+    );
+    if (!state.translateQueue.length) state.translateBtnState = "idle";
+    renderTranslateQueue();
+  });
+
   async function startTranslate(urlOverride = null, forceOverride = null) {
     const urlInput = document.getElementById("video-url");
     const url = (urlOverride !== null ? urlOverride : urlInput.value).trim();
     if (!url) { toast("Vui lòng dán link video."); return; }
-    if (urlOverride !== null) urlInput.value = urlOverride;
+
+    // Clear input immediately on click so user can paste the next link right away!
+    urlInput.value = "";
 
     const force = forceOverride !== null ? forceOverride : document.getElementById("opt-force").checked;
     const sendTg = document.getElementById("opt-send-tg").checked;
-    const box = document.getElementById("translate-status-box");
-    const btn = document.getElementById("btn-translate");
 
     haptic("medium");
-    btn.disabled = true;
-    box.classList.remove("hidden");
-    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang xử lý...</b></div>`;
+    const item = {
+      localId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      url,
+      force,
+      jobId: null,
+      status: "submitting",
+      progress: "Đang xếp hàng...",
+      result: null,
+      dup: null,
+      error: null,
+    };
+    state.translateQueue.unshift(item);
+    state.translateBtnState = "busy";
+    renderTranslateQueue();
 
     try {
       const resp = await api("/api/translate", {
@@ -182,53 +348,32 @@
       });
 
       if (resp.status === "duplicate") {
-        box.innerHTML = `
-          <div class="item-top">
-            <span class="badge badge-warn">${ICONS.alert} ĐÃ DỊCH TRƯỚC ĐÓ</span>
-            <span class="badge badge-red-soft">${esc(resp.platform.toUpperCase())}</span>
-          </div>
-          <div class="item-title" style="margin:6px 0;">${esc(resp.title_vi)}</div>
-          <div class="item-meta"><code>${esc(resp.video_id)}</code><span>${esc(resp.processed_at)}</span></div>
-          <div class="item-actions">
-            ${resp.download_url ? `<a class="btn btn-primary btn-sm" href="${resp.download_url}" target="_blank">${ICONS.download} Tải file cũ</a>` : ""}
-            <button class="btn btn-outline btn-sm" id="btn-dup-resend">${ICONS.send} Gửi Telegram</button>
-            <button class="btn btn-soft-red btn-sm" id="btn-dup-force">${ICONS.refresh} Dịch lại</button>
-          </div>`;
-        const btnResend = document.getElementById("btn-dup-resend");
-        if (btnResend) btnResend.onclick = () => resendToTelegram(resp.cache_key);
-        document.getElementById("btn-dup-force").onclick = () => startTranslate(url, true);
-        btn.disabled = false;
+        item.status = "duplicate";
+        item.dup = resp;
+        renderTranslateQueue();
         return;
       }
 
+      item.jobId = resp.job_id;
+      item.status = resp.status === "queued" ? "queued" : "running";
+      renderTranslateQueue();
+
       pollJob(resp.job_id, (job) => {
-        if (job.status === "running") {
-          box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><div><b>Đang xử lý...</b><div class="card-sub">${esc(job.progress)}</div></div></div>`;
-        } else if (job.status === "done") {
-          const r = job.result || {};
-          box.innerHTML = `
-            <div class="item-top">
-              <span class="badge badge-ok">${ICONS.check} HOÀN TẤT</span>
-              <span class="badge badge-red">${esc((r.platform || "").toUpperCase())}</span>
-            </div>
-            <div class="item-title" style="margin:6px 0;">${esc(r.title_vi)}</div>
-            <div class="item-actions">
-              ${r.download_url ? `<a class="btn btn-primary btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Tải .docx</a>` : ""}
-              ${r.folder && r.filename ? `<button class="btn btn-outline btn-sm" id="btn-done-send-tg" type="button">${ICONS.send} Gửi Telegram</button>` : ""}
-            </div>`;
-          const sendBtn = document.getElementById("btn-done-send-tg");
-          if (sendBtn) sendBtn.onclick = () => sendFileToTelegram(r.folder, r.filename, sendBtn);
-          btn.disabled = false;
+        item.status = job.status;
+        item.progress = job.progress || "";
+        if (job.status === "done") {
+          item.result = job.result || {};
           loadStatus();
           haptic("medium");
         } else if (job.status === "error") {
-          box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(job.error)}</div>`;
-          btn.disabled = false;
+          item.error = job.error || "Lỗi xử lý";
         }
+        renderTranslateQueue();
       });
     } catch (err) {
-      box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(err.message)}</div>`;
-      btn.disabled = false;
+      item.status = "error";
+      item.error = err.message;
+      renderTranslateQueue();
     }
   }
   document.getElementById("btn-translate").addEventListener("click", () => startTranslate());
@@ -238,7 +383,7 @@
       try {
         const job = await api(`/api/jobs/${jobId}`);
         onUpdate(job);
-        if (job.status === "running") setTimeout(tick, 1800);
+        if (job.status === "running" || job.status === "queued") setTimeout(tick, 1800);
       } catch (err) {
         onUpdate({ status: "error", error: err.message });
       }
@@ -636,8 +781,8 @@
       document.getElementById("system-pills").innerHTML = `
         <span class="badge ${s.gemini_ready ? "badge-ok" : "badge-err"}">${ICONS.shield} Gemini</span>
         <span class="badge ${s.groq_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Groq</span>
-        <span class="badge ${s.bilibili_cookies_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Bilibili</span>
-        <span class="badge ${s.youtube_cookies_ready ? "badge-ok" : "badge-muted"}">${ICONS.shield} YouTube</span>`;
+        <span class="badge ${s.dedup_cloud_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Lưu trùng Cloud</span>
+        <span class="badge ${s.bilibili_cookies_ready ? "badge-ok" : "badge-warn"}">${ICONS.shield} Bilibili</span>`;
       const plats = ["bilibili", "douyin", "youtube", "tiktok", "facebook"];
       document.getElementById("platform-stats").innerHTML = plats.map((p) => `
         <div class="stat-tile">
