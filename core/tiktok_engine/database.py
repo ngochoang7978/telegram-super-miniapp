@@ -637,6 +637,23 @@ class AssistantDatabase:
             ).fetchone()
             return self._row_to_slot(row) if row is not None else None
 
+    def get_slot_by_id(self, slot_id: int) -> Optional[ScheduleSlotRecord]:
+        with self.transaction() as conn:
+            row = conn.execute(
+                """
+                SELECT s.*,
+                       t.code AS topic_code,
+                       t.name_vi AS topic_name_vi,
+                       t.stage AS topic_stage,
+                       t.priority_group AS topic_priority
+                FROM schedule_slots s
+                JOIN topics t ON t.id = s.topic_id
+                WHERE s.id = ?
+                """,
+                (slot_id,),
+            ).fetchone()
+            return self._row_to_slot(row) if row is not None else None
+
     def get_slot_by_date(self, scheduled_date: str, slot_index: int = 1) -> Optional[ScheduleSlotRecord]:
         with self.transaction() as conn:
             row = conn.execute(

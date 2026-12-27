@@ -16,6 +16,7 @@
     scannedVideos: [],
     translateQueue: [],
     translateBtnState: "idle", // "idle" | "busy" | "done"
+    slotJobs: {}, // slot_id -> {jobId, progress}
     topicsLoaded: false,
     topicsData: [],
     openTopicCode: null,
@@ -39,6 +40,7 @@
     chev: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6 1.4-1.4z"/></svg>',
     spark: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>',
     bolt: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>',
+    doc: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M6 2a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6H6zm7 1.5L18.5 9H13V3.5zM8 12h8v1.8H8V12zm0 3.5h8v1.8H8v-1.8z"/></svg>',
     plus: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7V4z"/></svg>',
     trash: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12l-1 14H7L6 7zm3-3h6l1 2H8l1-2z"/></svg>',
   };
@@ -500,6 +502,42 @@
       wrap.innerHTML = data.slots.map((s) => {
         const isToday = s.date === data.today;
         const badgeCls = s.status === "published" ? "badge-ok" : (s.status === "filmed" || s.status === "scripted" ? "badge-red-soft" : "badge-muted");
+        const props = s.proposals || [];
+        const runningJob = state.slotJobs[s.id];
+
+        let propsHtml = "";
+        if (runningJob) {
+          propsHtml = `
+            <div class="prop-progress">
+              <span class="spinner"></span>
+              <span>${esc(runningJob.progress || "Đang săn & dịch 3 video Bilibili...")}</span>
+            </div>`;
+        } else if (props.length) {
+          propsHtml = `
+            <div class="prop-box">
+              <div class="prop-box-head">
+                <span>3 bản dịch đề xuất</span>
+                <button class="btn btn-outline btn-sm" type="button" data-gen-slot="${s.id}" data-gen-replace="1" style="padding:4px 8px;font-size:11px;">
+                  ${ICONS.refresh} Đổi 3 bản khác
+                </button>
+              </div>
+              ${props.map((p, idx) => `
+                <div class="prop-item ${p.selected ? "prop-selected" : ""}">
+                  <div class="prop-item-top">
+                    <span class="badge ${p.selected ? "badge-ok" : "badge-red-soft"}">${p.selected ? `${ICONS.check} Đã chọn quay` : `Bản ${idx + 1}`}</span>
+                    <span class="card-sub">${Number(p.views || 0).toLocaleString()} view${p.duration ? ` · ${esc(p.duration)}` : ""}</span>
+                  </div>
+                  <div class="prop-title">${esc(p.title_vi)}</div>
+                  ${p.summary_vi ? `<div class="prop-summary">${esc(p.summary_vi)}</div>` : ""}
+                  <div class="item-actions">
+                    <button class="btn btn-primary btn-sm" type="button" data-read-sk="${esc(s.slot_key)}" data-read-bv="${esc(p.bvid)}" data-read-sid="${s.id}">${ICONS.doc} Đọc</button>
+                    <button class="btn btn-outline btn-sm" type="button" data-send-sk="${esc(s.slot_key)}" data-send-bv="${esc(p.bvid)}">${ICONS.send} Gửi .docx</button>
+                    ${p.selected ? "" : `<button class="btn btn-soft-red btn-sm" type="button" data-sel-sid="${s.id}" data-sel-bv="${esc(p.bvid)}">${ICONS.check} Chọn quay</button>`}
+                  </div>
+                </div>`).join("")}
+            </div>`;
+        }
+
         return `
           <div class="item-card ${isToday ? "today-card" : ""}">
             <div class="item-top">
@@ -517,7 +555,9 @@
             <div class="item-actions">
               <button class="btn btn-soft-red btn-sm" data-cycle-id="${s.id}" data-cur="${esc(s.status)}">${ICONS.refresh} Trạng thái</button>
               ${s.keyword_zh ? `<button class="btn btn-outline btn-sm" data-copy="${esc(s.keyword_zh)}">${ICONS.copy} Copy Trung</button>` : ""}
+              ${(!props.length && !runningJob && s.keyword_zh) ? `<button class="btn btn-primary btn-sm" type="button" data-gen-slot="${s.id}" data-gen-replace="0">${ICONS.spark} Tạo 3 bản dịch</button>` : ""}
             </div>
+            ${propsHtml}
           </div>`;
       }).join("");
 
@@ -534,8 +574,143 @@
       wrap.querySelectorAll("[data-copy]").forEach((b) => {
         b.addEventListener("click", () => copyText(b.dataset.copy));
       });
+      wrap.querySelectorAll("[data-gen-slot]").forEach((b) => {
+        b.addEventListener("click", () => startSlotProposals(Number(b.dataset.genSlot), b.dataset.genReplace === "1"));
+      });
+      wrap.querySelectorAll("[data-read-sk]").forEach((b) => {
+        b.addEventListener("click", () => openProposalReader(b.dataset.readSk, b.dataset.readBv, Number(b.dataset.readSid)));
+      });
+      wrap.querySelectorAll("[data-send-sk]").forEach((b) => {
+        b.addEventListener("click", () => sendProposalDocx(b.dataset.sendSk, b.dataset.sendBv, b));
+      });
+      wrap.querySelectorAll("[data-sel-sid]").forEach((b) => {
+        b.addEventListener("click", () => selectProposal(Number(b.dataset.selSid), b.dataset.selBv));
+      });
     } catch (err) {
       document.getElementById("tiktok-slots-list").innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
+    }
+  }
+
+  async function startSlotProposals(slotId, replace = false) {
+    haptic("medium");
+    state.slotJobs[slotId] = { jobId: null, progress: "Đang khởi chạy..." };
+    loadTikTokPlan();
+    try {
+      const resp = await api(`/api/tiktok/slot/${slotId}/proposals/generate`, {
+        method: "POST",
+        body: JSON.stringify({ replace }),
+      });
+      trackSlotProposalJob(slotId, resp.job_id);
+    } catch (err) {
+      delete state.slotJobs[slotId];
+      toast(`Lỗi: ${err.message}`);
+      loadTikTokPlan();
+    }
+  }
+
+  function trackSlotProposalJob(slotId, jobId) {
+    state.slotJobs[slotId] = { jobId, progress: "Đang săn Top 3 video Bilibili..." };
+    loadTikTokPlan();
+    pollJob(jobId, (job) => {
+      if (job.status === "queued" || job.status === "running") {
+        state.slotJobs[slotId] = { jobId, progress: job.progress || "Đang dịch 3 bản..." };
+        loadTikTokPlan();
+      } else if (job.status === "done") {
+        delete state.slotJobs[slotId];
+        haptic("medium");
+        toast("Đã tạo xong 3 bản dịch đề xuất!");
+        loadTikTokPlan();
+      } else {
+        delete state.slotJobs[slotId];
+        toast(`Lỗi: ${job.error || "Tạo 3 bản dịch thất bại"}`);
+        loadTikTokPlan();
+      }
+    });
+  }
+
+  document.getElementById("btn-prepare-today").addEventListener("click", async () => {
+    const btn = document.getElementById("btn-prepare-today");
+    btn.disabled = true;
+    try {
+      const resp = await api("/api/tiktok/proposals/prepare-today", { method: "POST" });
+      if (!resp.started_count) {
+        toast("Các video Hôm nay đã có sẵn 3 bản dịch!");
+      } else {
+        toast(`Đang tạo sẵn 3 bản dịch cho ${resp.started_count} slot Hôm nay...`);
+        (resp.jobs || []).forEach((j) => trackSlotProposalJob(j.slot_id, j.job_id));
+      }
+    } catch (err) {
+      toast(`Lỗi: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function selectProposal(slotId, bvid) {
+    try {
+      await api(`/api/tiktok/slot/${slotId}/proposals/${encodeURIComponent(bvid)}/select`, { method: "POST" });
+      haptic("medium");
+      toast("Đã chọn bài viết này để quay!");
+      closeReaderModal();
+      loadTikTokPlan();
+    } catch (err) {
+      toast(`Lỗi: ${err.message}`);
+    }
+  }
+
+  async function sendProposalDocx(slotKey, bvid, btnEl = null) {
+    if (btnEl) btnEl.disabled = true;
+    try {
+      await api(`/api/tiktok/proposals/${encodeURIComponent(slotKey)}/${encodeURIComponent(bvid)}/send`, { method: "POST" });
+      haptic("medium");
+      toast("Đã gửi file .docx vào Telegram!");
+    } catch (err) {
+      toast(`Lỗi: ${err.message}`);
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  function closeReaderModal() {
+    document.getElementById("reader-modal").classList.add("hidden");
+  }
+  document.getElementById("btn-reader-close").addEventListener("click", closeReaderModal);
+  document.getElementById("reader-modal").addEventListener("click", (e) => {
+    if (e.target && e.target.id === "reader-modal") closeReaderModal();
+  });
+
+  async function openProposalReader(slotKey, bvid, slotId) {
+    const modal = document.getElementById("reader-modal");
+    const titleEl = document.getElementById("reader-title");
+    const bodyEl = document.getElementById("reader-body");
+    const footEl = document.getElementById("reader-foot");
+    modal.classList.remove("hidden");
+    titleEl.textContent = "Đang tải bài viết...";
+    bodyEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang mở bản dịch...</b></div>`;
+    footEl.innerHTML = "";
+    try {
+      const p = await api(`/api/tiktok/proposals/${encodeURIComponent(slotKey)}/${encodeURIComponent(bvid)}`);
+      titleEl.textContent = p.title_vi || bvid;
+      const cleanArticle = String(p.content_md || "").replace(/^#+\s*/gm, "").trim();
+      bodyEl.innerHTML = `
+        <div class="item-meta" style="margin-top:0;">
+          <span>${esc(p.author || "Bilibili")}</span>
+          <span>${Number(p.views || 0).toLocaleString()} view</span>
+          ${p.duration ? `<span>${esc(p.duration)}</span>` : ""}
+          ${p.url ? `<a href="${esc(p.url)}" target="_blank" style="color:var(--red);font-weight:700;">Mở Bilibili</a>` : ""}
+        </div>
+        ${p.summary_vi ? `<div class="reader-summary-box"><b>Tóm tắt nội dung</b>${esc(p.summary_vi)}</div>` : ""}
+        <div class="reader-article">${esc(cleanArticle)}</div>`;
+      footEl.innerHTML = `
+        <button class="btn btn-outline btn-sm" id="btn-reader-copy" type="button">${ICONS.copy} Copy bài</button>
+        <button class="btn btn-soft-red btn-sm" id="btn-reader-send" type="button">${ICONS.send} Gửi .docx</button>
+        <button class="btn btn-primary btn-sm" id="btn-reader-select" type="button">${ICONS.check} ${p.selected ? "Đã chọn" : "Chọn quay"}</button>`;
+      document.getElementById("btn-reader-copy").onclick = () => copyText(`${p.title_vi}\n\n${cleanArticle}`);
+      const sendB = document.getElementById("btn-reader-send");
+      sendB.onclick = () => sendProposalDocx(slotKey, bvid, sendB);
+      document.getElementById("btn-reader-select").onclick = () => selectProposal(slotId, bvid);
+    } catch (err) {
+      bodyEl.innerHTML = `<div style="color:var(--red);">Lỗi: ${esc(err.message)}</div>`;
     }
   }
 

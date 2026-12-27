@@ -45,6 +45,17 @@ from core.tiktok_engine.planner import (
     get_active_week_bounds,
     local_today,
 )
+from core.tiktok_engine.proposal_generator import generate_three_proposals_for_slot
+from core.tiktok_engine.proposal_store import (
+    ensure_proposal_docx,
+    get_proposal_detail,
+    get_slot_proposals_summary,
+    get_slot_seen_bvids,
+    make_slot_key,
+    save_slot_proposals,
+    select_slot_proposal,
+    sync_proposals_from_cloud,
+)
 from core.translator_engine.dedup_store import (
     DuplicateRecord,
     find_duplicate_by_raw_text,
@@ -275,6 +286,7 @@ async def lifespan(_app: FastAPI):
     _get_tiktok_db(cfg)
     sync_from_cloud(cfg)
     sync_dedup_from_cloud(cfg)
+    sync_proposals_from_cloud(cfg)
     if cfg.telegram_bot_token and cfg.space_url:
         TelegramAPI(cfg.telegram_bot_token).setup_webhook_and_menu(cfg.space_url, cfg.webhook_secret)
     else:
@@ -332,6 +344,10 @@ class ExpandTopicRequest(BaseModel):
 
 class AddKeywordRequest(BaseModel):
     text: str
+
+
+class GenerateProposalsRequest(BaseModel):
+    replace: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -774,6 +790,7 @@ async def api_tiktok_plan(
         "slots": [
             {
                 "id": s.id,
+                "slot_key": make_slot_key(s.scheduled_date, s.slot_index),
                 "date": s.scheduled_date,
                 "weekday": s.day_of_week,
                 "slot_index": s.slot_index,
@@ -784,6 +801,7 @@ async def api_tiktok_plan(
                 "keyword_zh": s.keyword_zh,
                 "keyword_vi": s.suggested_angle_vi,
                 "status": s.status,
+                "proposals": get_slot_proposals_summary(cfg, make_slot_key(s.scheduled_date, s.slot_index)),
             }
             for s in slots
         ],
@@ -825,6 +843,163 @@ async def api_tiktok_slot_status(
     db = _get_tiktok_db(cfg)
     db.update_slot_status(slot_id, st)
     return {"ok": True, "slot_id": slot_id, "status": st}
+
+
+def _run_slot_proposals_job(
+    job_id: str,
+    slot_id: int,
+    slot_key: str,
+    topic_code: str,
+    keyword_zh: str,
+    replace: bool,
+) -> None:
+    cfg = get_settings()
+    try:
+        _update_job(job_id, status="running", progress="Đang săn Top 3 video Bilibili...")
+        exclude = set(get_slot_seen_bvids(cfg, slot_key)) if replace else set()
+        proposals = generate_three_proposals_for_slot(
+            keyword_zh=keyword_zh,
+            cfg=cfg,
+            exclude_bvids=exclude,
+            progress_cb=lambda msg: _update_job(job_id, status="running", progress=msg),
+            target_count=3,
+        )
+        save_slot_proposals(cfg, slot_key, topic_code, keyword_zh, proposals)
+        _update_job(
+            job_id,
+            status="done",
+            progress=f"Đã tạo sẵn {len(proposals)} bản dịch!",
+            result={
+                "slot_id": slot_id,
+                "slot_key": slot_key,
+                "proposals": get_slot_proposals_summary(cfg, slot_key),
+            },
+        )
+    except Exception as exc:
+        _update_job(job_id, status="error", progress="Tạo 3 bản dịch thất bại", error=str(exc))
+
+
+@app.post("/api/tiktok/slot/{slot_id}/proposals/generate")
+async def api_generate_slot_proposals(
+    slot_id: int,
+    req: GenerateProposalsRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    slot = db.get_slot_by_id(slot_id)
+    if slot is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lịch quay này.")
+    if not slot.keyword_zh:
+        raise HTTPException(status_code=400, detail="Slot này chưa có từ khóa tiếng Trung.")
+
+    slot_key = make_slot_key(slot.scheduled_date, slot.slot_index)
+    jid = _create_job("proposals", f"{slot.topic_code}:{slot_key}", user_id=user_id, initial_status="queued")
+    _TRANSLATE_EXECUTOR.submit(
+        _run_slot_proposals_job, jid, slot.id, slot_key, slot.topic_code, slot.keyword_zh, req.replace
+    )
+    return {"status": "queued", "job_id": jid, "slot_id": slot.id, "slot_key": slot_key}
+
+
+@app.post("/api/tiktok/proposals/prepare-today")
+async def api_prepare_today_proposals(
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    today_iso = local_today(cfg.timezone_offset_hours).isoformat()
+    base_mon, _ = get_active_week_bounds(db, offset_hours=cfg.timezone_offset_hours)
+    _, slots = ensure_weekly_plan(db, base_mon)
+
+    today_slots = [s for s in slots if s.scheduled_date == today_iso]
+    if not today_slots:
+        today_slots = slots[:1]
+
+    jobs_started: List[Dict[str, Any]] = []
+    for s in today_slots:
+        sk = make_slot_key(s.scheduled_date, s.slot_index)
+        if get_slot_proposals_summary(cfg, sk):
+            continue
+        if not s.keyword_zh:
+            continue
+        jid = _create_job("proposals", f"{s.topic_code}:{sk}", user_id=user_id, initial_status="queued")
+        _TRANSLATE_EXECUTOR.submit(_run_slot_proposals_job, jid, s.id, sk, s.topic_code, s.keyword_zh, False)
+        jobs_started.append({"job_id": jid, "slot_id": s.id, "slot_key": sk})
+
+    return {"ok": True, "started_count": len(jobs_started), "jobs": jobs_started}
+
+
+@app.get("/api/tiktok/proposals/{slot_key}/{bvid}")
+async def api_get_proposal_detail(
+    slot_key: str,
+    bvid: str,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    detail = get_proposal_detail(cfg, slot_key, bvid)
+    if not detail:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài viết đề xuất này.")
+    return {
+        "slot_key": slot_key,
+        "bvid": detail["bvid"],
+        "url": detail.get("url", ""),
+        "author": detail.get("author", ""),
+        "views": int(detail.get("views") or 0),
+        "duration": detail.get("duration", ""),
+        "title_vi": detail.get("title_vi", ""),
+        "summary_vi": detail.get("summary_vi", ""),
+        "content_md": detail.get("content_md", ""),
+        "selected": bool(detail.get("selected")),
+    }
+
+
+@app.post("/api/tiktok/slot/{slot_id}/proposals/{bvid}/select")
+async def api_select_slot_proposal(
+    slot_id: int,
+    bvid: str,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    slot = db.get_slot_by_id(slot_id)
+    if slot is None:
+        raise HTTPException(status_code=404, detail="Không tìm thấy lịch quay này.")
+    slot_key = make_slot_key(slot.scheduled_date, slot.slot_index)
+    chosen = select_slot_proposal(cfg, slot_key, bvid)
+    if not chosen:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bản dịch để chọn.")
+    if slot.status == "planned":
+        db.update_slot_status(slot_id, "scripted")
+    return {"ok": True, "slot_id": slot_id, "slot_key": slot_key, "selected_bvid": bvid}
+
+
+@app.post("/api/tiktok/proposals/{slot_key}/{bvid}/send")
+async def api_send_proposal_docx(
+    slot_key: str,
+    bvid: str,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    if not user_id or not cfg.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="Chỉ gửi được khi mở Mini App bên trong Telegram.")
+    try:
+        docx_path = ensure_proposal_docx(cfg, slot_key, bvid)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    ok = TelegramAPI(cfg.telegram_bot_token).send_document(user_id, docx_path)
+    if not ok:
+        raise HTTPException(status_code=502, detail="Không gửi được file .docx tới Telegram.")
+    return {"ok": True, "filename": docx_path.name}
+
+
+@app.get("/api/tiktok/proposals/{slot_key}/{bvid}/download")
+async def api_download_proposal_docx(slot_key: str, bvid: str) -> FileResponse:
+    cfg = get_settings()
+    try:
+        docx_path = ensure_proposal_docx(cfg, slot_key, bvid)
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    return FileResponse(str(docx_path), filename=docx_path.name)
 
 
 @app.get("/api/tiktok/topics")

@@ -29,6 +29,8 @@ class PipelineOutputs:
     from_cache: bool = False
     skipped_duplicate: bool = False
     processed_at: str = ""
+    summary_vi: str = ""
+    content_md: str = ""
 
 
 def run_pipeline(
@@ -112,6 +114,7 @@ def run_pipeline(
                 summary_vi=summary_vi,
             )
             orig_title = video_data.title
+            final_content_md = translated_md
         elif routed.platform == "douyin":
             if not cfg.gemini_api_key:
                 raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong file .env.")
@@ -131,6 +134,7 @@ def run_pipeline(
             docx_path = out_dir / docx_filename
             build_social_video_docx(social_data, title_vi, content_md, method_label, docx_path, summary_vi=summary_vi)
             orig_title = social_data.title
+            final_content_md = content_md
         else:
             print(f"[1/3] [{routed.platform.upper()}] Lấy phụ đề (hoặc audio siêu nhẹ): {routed.resolved_url}")
             social_data = collect_social_video(routed.platform, routed.resolved_url, routed.video_id, work_dir, settings=cfg)
@@ -150,6 +154,7 @@ def run_pipeline(
             docx_path = out_dir / docx_filename
             build_social_video_docx(social_data, title_vi, content_md, method_label, docx_path, summary_vi=summary_vi)
             orig_title = social_data.title
+            final_content_md = content_md
 
         record_processed_video(routed, raw_input, orig_title, title_vi, docx_path, cfg)
         print(f"Hoàn tất! File kết quả: {docx_path}")
@@ -163,6 +168,8 @@ def run_pipeline(
             from_cache=False,
             skipped_duplicate=False,
             processed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            summary_vi=summary_vi,
+            content_md=final_content_md,
         )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
