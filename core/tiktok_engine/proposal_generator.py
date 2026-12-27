@@ -46,10 +46,22 @@ def _fmt_dur(sec: int) -> str:
     return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
-def _clean_search_query(keyword_zh: str) -> str:
-    q = re.sub(r"[？?！!。，,、]+", " ", (keyword_zh or "").strip())
-    q = re.sub(r"\s+", " ", q).strip()
-    return q[:36]
+def _build_search_queries(keyword_zh: str) -> List[str]:
+    """Generate 1-3 progressively tighter Chinese search queries so Bilibili always returns rich results."""
+    raw = re.sub(r"[？?！!。，,、]+", " ", (keyword_zh or "").strip())
+    raw = re.sub(r"\s+", " ", raw).strip()
+    if not raw:
+        return []
+    queries = [raw[:32]]
+    # Strip conversational filler characters for tighter Bilibili search matching
+    tight = re.sub(r"[了的吗呢啊呀吧还要怎么如何哪些应该可以是不是]", " ", raw)
+    tight = re.sub(r"\s+", " ", tight).strip()
+    if len(tight) >= 4 and tight not in queries:
+        queries.append(tight[:24])
+    compact = tight.replace(" ", "")[:8]
+    if len(compact) >= 4 and compact not in queries:
+        queries.append(compact)
+    return queries[:3]
 
 
 def search_bilibili_top_candidates(
@@ -58,9 +70,9 @@ def search_bilibili_top_candidates(
     exclude_bvids: Optional[Set[str]] = None,
     limit: int = 8,
 ) -> List[Dict[str, Any]]:
-    """Search Bilibili via WBI API and rank Top talking-head video candidates (4-15 min preferred)."""
-    query = _clean_search_query(keyword_zh)
-    if not query:
+    """Search Bilibili via WBI API (with cookies + homepage buvid warmup) and rank Top talking-head videos."""
+    queries = _build_search_queries(keyword_zh)
+    if not queries:
         raise ValueError("Slot chưa có từ khóa tiếng Trung để tìm trên Bilibili.")
 
     excluded = set(exclude_bvids or set())
@@ -81,14 +93,12 @@ def search_bilibili_top_candidates(
 
     raw_items: List[Dict[str, Any]] = []
     with httpx.Client(headers=headers, cookies=cookies, follow_redirects=True, timeout=18.0) as client:
+        try:
+            client.get("https://www.bilibili.com/", timeout=10.0)
+        except Exception:
+            pass
         _ensure_buvid_cookies(client)
         mixin_key = _get_wbi_mixin_key(client)
-
-        # Try full query first; if too few results, also try a shorter 8-char core query
-        queries = [query]
-        short_q = query.replace(" ", "")[:9]
-        if len(short_q) >= 4 and short_q != query:
-            queries.append(short_q)
 
         for q_try in queries:
             for order_mode in ("totalrank", "click"):
