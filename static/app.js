@@ -20,6 +20,12 @@
     libMode: "channels", // "channels" | "videos"
     openChannelKey: null,
     channelsCache: [],
+    channelVideosCache: {}, // channelKey -> full videos payload
+    channelLoading: {},
+    channelError: {},
+    channelSort: {}, // channelKey -> "time" | "views"
+    channelFilter: {}, // channelKey -> "all" | "translated"
+    channelLimit: {}, // channelKey -> number of visible rows
     topicsLoaded: false,
     topicsData: [],
     openTopicCode: null,
@@ -373,6 +379,7 @@
         item.progress = job.progress || "";
         if (job.status === "done") {
           item.result = job.result || {};
+          state.channelVideosCache = {};
           loadStatus();
           haptic("medium");
         } else if (job.status === "error") {
@@ -453,6 +460,7 @@
           document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video${r.mid ? ` · ${r.mid}` : ""}`;
           document.getElementById("scan-xlsx-link").href = r.download_url;
           state.scannedVideos = r.videos || [];
+          state.channelVideosCache = {};
           renderScanList("");
           btn.disabled = false;
         } else if (job.status === "error") {
@@ -1026,6 +1034,29 @@
     }
   }
 
+  function formatViews(n) {
+    const num = Number(n || 0);
+    if (num >= 1000000) return `${(num / 1000000).toFixed(1).replace(/\.0$/, "")}M`;
+    if (num >= 1000) return `${(num / 1000).toFixed(1).replace(/\.0$/, "")}K`;
+    return String(num);
+  }
+
+  async function fetchChannelVideos(channelKey, force = false) {
+    if (!force && state.channelVideosCache[channelKey]) return;
+    state.channelLoading[channelKey] = true;
+    delete state.channelError[channelKey];
+    renderChannels();
+    try {
+      const data = await api(`/api/channels/videos?channel_key=${encodeURIComponent(channelKey)}&sort=time&filter=all`);
+      state.channelVideosCache[channelKey] = data;
+    } catch (err) {
+      state.channelError[channelKey] = err.message || "Không tải được danh sách video.";
+    } finally {
+      state.channelLoading[channelKey] = false;
+      renderChannels();
+    }
+  }
+
   async function loadChannels() {
     const q = document.getElementById("history-search").value.trim();
     const plat = document.getElementById("history-platform").value;
@@ -1034,6 +1065,9 @@
       const data = await api(`/api/channels?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(plat)}`);
       state.channelsCache = data.channels || [];
       renderChannels();
+      if (state.openChannelKey && !state.channelVideosCache[state.openChannelKey] && !state.channelLoading[state.openChannelKey]) {
+        fetchChannelVideos(state.openChannelKey);
+      }
     } catch (err) {
       list.innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
     }
@@ -1047,44 +1081,108 @@
     }
 
     list.innerHTML = state.channelsCache.map((ch) => {
-      const isOpen = state.openChannelKey === ch.channel_key;
+      const key = ch.channel_key;
+      const isOpen = state.openChannelKey === key;
       const canScan = ch.channel_url && ["bilibili", "douyin", "youtube", "tiktok", "facebook"].includes(ch.platform);
 
       let bodyHtml = "";
       if (isOpen) {
-        const vidRows = (ch.videos || []).map((v) => `
-          <div class="kw-row">
-            <div class="kw-text">
-              <div class="kw-zh" style="font-size:13.2px;">${esc(v.title_vi)}</div>
-              <div class="kw-vi"><code>${esc(v.video_id)}</code> · ${esc(v.updated_at)}</div>
-            </div>
-            <div class="kw-btns">
-              <button class="btn btn-primary btn-sm" type="button" data-ch-read="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.doc} Đọc</button>
-              <button class="btn btn-outline btn-sm" type="button" data-ch-resend="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.send} Tele</button>
-            </div>
-          </div>`).join("") || `<div style="padding:10px;text-align:center;color:var(--hint);font-size:12.2px;">Chưa có video nào dịch từ kênh này.</div>`;
+        const actionBar = ch.channel_url ? `
+          <div class="item-actions" style="margin-bottom:9px;">
+            <button class="btn btn-outline btn-sm" type="button" data-ch-copy="${esc(ch.channel_url)}">${ICONS.copy} Copy link</button>
+            <a class="btn btn-soft-red btn-sm" href="${esc(ch.channel_url)}" target="_blank">${ICONS.link} Mở kênh</a>
+            ${canScan ? `<button class="btn btn-primary btn-sm" type="button" data-ch-scan-url="${esc(ch.channel_url)}" data-ch-scan-plat="${esc(ch.platform)}">${ICONS.refresh} Quét lại</button>` : ""}
+          </div>` : "";
 
-        bodyHtml = `
-          <div class="topic-body">
-            ${ch.channel_url ? `
-              <div class="item-actions" style="margin-bottom:9px;">
-                <button class="btn btn-outline btn-sm" type="button" data-ch-copy="${esc(ch.channel_url)}">${ICONS.copy} Copy link kênh</button>
-                <a class="btn btn-soft-red btn-sm" href="${esc(ch.channel_url)}" target="_blank">${ICONS.link} Mở kênh</a>
-                ${canScan ? `<button class="btn btn-primary btn-sm" type="button" data-ch-scan-url="${esc(ch.channel_url)}" data-ch-scan-plat="${esc(ch.platform)}">${ICONS.play} Quét kênh</button>` : ""}
-              </div>` : ""}
-            <div class="kw-table">${vidRows}</div>
-          </div>`;
+        let contentHtml = "";
+        if (state.channelLoading[key]) {
+          contentHtml = `
+            <div style="display:flex;align-items:center;gap:8px;padding:12px 4px;">
+              <span class="spinner"></span>
+              <span class="card-sub">Đang tải danh sách video...</span>
+            </div>`;
+        } else if (state.channelError[key]) {
+          contentHtml = `
+            <div style="padding:8px 4px;color:var(--red);font-size:12.5px;">
+              ${esc(state.channelError[key])}
+              <button class="btn btn-outline btn-sm" type="button" data-ch-reload="${esc(key)}" style="margin-left:8px;">Thử lại</button>
+            </div>`;
+        } else {
+          const payload = state.channelVideosCache[key];
+          const allVids = payload ? (payload.videos || []) : [];
+          const totalAll = payload ? (payload.total_all || allVids.length) : 0;
+          const totalTrans = payload ? (payload.total_translated || 0) : 0;
+          const sortMode = state.channelSort[key] || "time";
+          const filterMode = state.channelFilter[key] || "all";
+          const limit = state.channelLimit[key] || 60;
+
+          let listVids = filterMode === "translated" ? allVids.filter((v) => v.is_translated) : allVids.slice();
+          if (sortMode === "views") {
+            listVids.sort((a, b) => (b.views - a.views) || (b.created - a.created) || (a.scan_order - b.scan_order));
+          } else {
+            listVids.sort((a, b) => {
+              const ah = a.created > 0 ? 0 : 1;
+              const bh = b.created > 0 ? 0 : 1;
+              return (ah - bh) || (b.created - a.created) || (a.scan_order - b.scan_order);
+            });
+          }
+
+          const visible = listVids.slice(0, limit);
+          const remaining = listVids.length - visible.length;
+
+          const controlsHtml = `
+            <div class="ch-controls">
+              <div class="ch-pill-group">
+                <button class="kw-filter-btn ${filterMode === "all" ? "active" : ""}" type="button" data-ch-filter="${esc(key)}" data-fval="all">Toàn bộ (${totalAll})</button>
+                <button class="kw-filter-btn ${filterMode === "translated" ? "active" : ""}" type="button" data-ch-filter="${esc(key)}" data-fval="translated">Đã dịch (${totalTrans})</button>
+              </div>
+              <div class="ch-pill-group">
+                <button class="kw-filter-btn ${sortMode === "time" ? "active" : ""}" type="button" data-ch-sort="${esc(key)}" data-sval="time">Mới nhất</button>
+                <button class="kw-filter-btn ${sortMode === "views" ? "active" : ""}" type="button" data-ch-sort="${esc(key)}" data-sval="views">Nhiều view</button>
+              </div>
+            </div>`;
+
+          const vidRows = visible.map((v) => `
+            <div class="kw-row ${v.is_translated ? "kw-custom" : ""}">
+              <div class="kw-text">
+                <div class="kw-zh" style="font-size:13.2px;">${esc(v.title_vi)}</div>
+                <div class="ch-vid-meta">
+                  ${v.is_translated ? `<span class="kw-tag kw-tag-src">✓ Đã dịch</span>` : ""}
+                  ${v.views > 0 ? `<span class="ch-meta-item">${ICONS.eye} ${formatViews(v.views)}</span>` : ""}
+                  ${v.duration ? `<span class="ch-meta-item">${ICONS.clock} ${esc(v.duration)}</span>` : ""}
+                  ${v.date_str ? `<span class="ch-meta-item">${esc(v.date_str)}</span>` : ""}
+                </div>
+              </div>
+              <div class="kw-btns">
+                ${v.is_translated ? `
+                  <button class="btn btn-primary btn-sm" type="button" data-ch-read="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.doc} Đọc</button>
+                  <button class="btn btn-outline btn-sm" type="button" data-ch-resend="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.send} Tele</button>
+                ` : `
+                  ${v.url ? `<button class="btn btn-primary btn-sm" type="button" data-ch-trans-url="${esc(v.url)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.play} Dịch</button>` : ""}
+                  ${v.url ? `<a class="btn btn-outline btn-sm" href="${esc(v.url)}" target="_blank" style="padding:5px 8px;font-size:11.5px;">${ICONS.link} Mở</a>` : ""}
+                `}
+              </div>
+            </div>`).join("") || `<div style="padding:12px;text-align:center;color:var(--hint);font-size:12.2px;">${filterMode === "translated" ? "Chưa có video nào dịch từ kênh này." : "Chưa có danh sách video. Hãy bấm Quét lại để đồng bộ lên Kho."}</div>`;
+
+          const moreBtn = remaining > 0
+            ? `<button class="btn btn-outline btn-sm ch-more-btn" type="button" data-ch-more="${esc(key)}">Xem thêm (${remaining} video còn lại)</button>`
+            : "";
+
+          contentHtml = `${controlsHtml}<div class="kw-table">${vidRows}</div>${moreBtn}`;
+        }
+
+        bodyHtml = `<div class="topic-body">${actionBar}${contentHtml}</div>`;
       }
 
       return `
         <div class="topic-card ${isOpen ? "open" : ""}">
-          <button class="topic-head" type="button" data-toggle-ch="${esc(ch.channel_key)}" data-toggle-ch-url="${esc(ch.channel_url || "")}">
+          <button class="topic-head" type="button" data-toggle-ch="${esc(key)}" data-toggle-ch-url="${esc(ch.channel_url || "")}">
             <div class="topic-head-left">
               <div class="topic-head-title">${esc(ch.channel_name)}</div>
               <div class="topic-head-badges">
                 <span class="badge badge-red-soft">${esc(ch.platform.toUpperCase())}</span>
-                <span class="badge badge-ok">${ch.downloaded_count} video đã tải</span>
-                ${ch.total_videos_scanned ? `<span class="badge badge-muted">Quét: ${ch.total_videos_scanned}</span>` : ""}
+                ${ch.total_videos_scanned ? `<span class="badge badge-muted">${ch.total_videos_scanned} video đã quét</span>` : ""}
+                ${ch.downloaded_count ? `<span class="badge badge-ok">${ch.downloaded_count} đã dịch</span>` : (!ch.total_videos_scanned ? `<span class="badge badge-muted">0 video</span>` : "")}
               </div>
             </div>
             <span class="topic-chevron">${ICONS.chev}</span>
@@ -1093,7 +1191,7 @@
         </div>`;
     }).join("");
 
-    // Tapping a channel header BOTH auto-copies channel URL AND toggles the video list!
+    // Tapping a channel header BOTH auto-copies channel URL AND toggles the full video list!
     list.querySelectorAll("[data-toggle-ch]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const key = btn.dataset.toggleCh;
@@ -1103,9 +1201,43 @@
         } else {
           haptic("light");
         }
-        state.openChannelKey = state.openChannelKey === key ? null : key;
+        const opening = state.openChannelKey !== key;
+        state.openChannelKey = opening ? key : null;
+        renderChannels();
+        if (opening && !state.channelVideosCache[key] && !state.channelLoading[key]) {
+          fetchChannelVideos(key);
+        }
+      });
+    });
+
+    list.querySelectorAll("[data-ch-filter]").forEach((b) => {
+      b.addEventListener("click", () => {
+        haptic("light");
+        state.channelFilter[b.dataset.chFilter] = b.dataset.fval;
+        state.channelLimit[b.dataset.chFilter] = 60;
         renderChannels();
       });
+    });
+
+    list.querySelectorAll("[data-ch-sort]").forEach((b) => {
+      b.addEventListener("click", () => {
+        haptic("light");
+        state.channelSort[b.dataset.chSort] = b.dataset.sval;
+        state.channelLimit[b.dataset.chSort] = 60;
+        renderChannels();
+      });
+    });
+
+    list.querySelectorAll("[data-ch-more]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const k = b.dataset.chMore;
+        state.channelLimit[k] = (state.channelLimit[k] || 60) + 60;
+        renderChannels();
+      });
+    });
+
+    list.querySelectorAll("[data-ch-reload]").forEach((b) => {
+      b.addEventListener("click", () => fetchChannelVideos(b.dataset.chReload, true));
     });
 
     list.querySelectorAll("[data-ch-copy]").forEach((b) => {
@@ -1116,6 +1248,12 @@
     });
     list.querySelectorAll("[data-ch-resend]").forEach((b) => {
       b.addEventListener("click", () => resendToTelegram(b.dataset.chResend, b));
+    });
+    list.querySelectorAll("[data-ch-trans-url]").forEach((b) => {
+      b.addEventListener("click", () => {
+        switchTab("translate");
+        startTranslate(b.dataset.chTransUrl, false);
+      });
     });
     list.querySelectorAll("[data-ch-scan-url]").forEach((b) => {
       b.addEventListener("click", () => {

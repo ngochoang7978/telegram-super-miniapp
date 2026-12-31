@@ -184,6 +184,28 @@ def _extract_yt_text(obj: Any) -> str:
     return ""
 
 
+def _parse_relative_yt_time(raw: str) -> int:
+    """Convert YouTube relative publish text like '2 days ago', '3 weeks ago', '1 year ago' to approximate Unix ts."""
+    s = (raw or "").strip().lower()
+    if not s:
+        return 0
+    m = re.search(r"(\d+)\s*(second|minute|hour|day|week|month|year)", s)
+    if not m:
+        return 0
+    n = int(m.group(1))
+    unit = m.group(2)
+    mult = {
+        "second": 1,
+        "minute": 60,
+        "hour": 3600,
+        "day": 86400,
+        "week": 7 * 86400,
+        "month": 30 * 86400,
+        "year": 365 * 86400,
+    }.get(unit, 0)
+    return max(0, int(time.time()) - n * mult) if mult else 0
+
+
 def _walk_yt_videos(obj: Any, videos: List[ChannelVideo], seen: set, continuations: List[str]) -> None:
     if isinstance(obj, dict):
         # Standard /videos item: videoRenderer
@@ -195,6 +217,7 @@ def _walk_yt_videos(obj: Any, videos: List[ChannelVideo], seen: set, continuatio
                 title = _extract_yt_text(vr.get("title")) or vid
                 views_txt = _extract_yt_text(vr.get("viewCountText")) or _extract_yt_text(vr.get("shortViewCountText"))
                 dur_txt = _extract_yt_text(vr.get("lengthText"))
+                pub_txt = _extract_yt_text(vr.get("publishedTimeText"))
                 videos.append(
                     ChannelVideo(
                         bvid=vid,
@@ -202,7 +225,7 @@ def _walk_yt_videos(obj: Any, videos: List[ChannelVideo], seen: set, continuatio
                         title_zh=title,
                         views=_parse_view_text(views_txt),
                         comments_count=0,
-                        created=0,
+                        created=_parse_relative_yt_time(pub_txt),
                         duration=dur_txt,
                         url=f"https://www.youtube.com/watch?v={vid}",
                     )

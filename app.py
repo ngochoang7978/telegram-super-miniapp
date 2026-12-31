@@ -61,12 +61,14 @@ from core.translator_engine.dedup_store import (
     ensure_dedup_docx,
     find_duplicate_by_raw_text,
     find_duplicate_video,
+    get_channel_full_videos,
     get_channel_stats,
     get_dedup_stats,
     is_dedup_cloud_enabled,
     load_article_content,
     load_cache_index,
     record_scanned_channel,
+    save_scanned_channel_videos,
     sync_channels_from_cloud,
     sync_dedup_from_cloud,
 )
@@ -501,7 +503,7 @@ def _run_scan_job(
             elif scan.platform == "facebook" and ch_id_display:
                 ch_url_save = f"https://www.facebook.com/{ch_id_display}/videos"
         try:
-            record_scanned_channel(
+            ch_key_saved = record_scanned_channel(
                 settings=cfg,
                 platform=scan.platform,
                 channel_id=ch_id_display,
@@ -509,6 +511,7 @@ def _run_scan_job(
                 channel_url=ch_url_save,
                 total_videos=len(scan.videos),
             )
+            save_scanned_channel_videos(cfg, ch_key_saved, scan.platform, scan.videos)
         except Exception as rec_exc:
             print(f"[ChannelStore] Warning recording scanned channel: {rec_exc}")
         videos_payload = [
@@ -699,6 +702,24 @@ async def api_channels(
                 if len(parts) >= 5:
                     parts[-1] = urllib.parse.quote(parts[-1])
                     v["download_url"] = "/".join(parts)
+    return data
+
+
+@app.get("/api/channels/videos")
+async def api_channel_videos(
+    channel_key: str = Query(...),
+    sort: str = Query(default="time"),
+    filter: str = Query(default="all"),
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    data = get_channel_full_videos(cfg, channel_key=channel_key, sort_by=sort, filter_mode=filter)
+    for v in data["videos"]:
+        if v.get("download_url"):
+            parts = v["download_url"].split("/")
+            if len(parts) >= 5:
+                parts[-1] = urllib.parse.quote(parts[-1])
+                v["download_url"] = "/".join(parts)
     return data
 
 

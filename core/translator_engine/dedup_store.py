@@ -57,6 +57,7 @@ _MEM_OUTPUTS_DIR: Optional[Path] = None
 _MEM_INDEX: Dict[str, Any] = {}
 _MEM_ALIASES: Dict[str, str] = {}
 _MEM_CHANNELS: Dict[str, Dict[str, Any]] = {}
+_MEM_SCANNED_VIDEOS: Dict[str, List[Dict[str, Any]]] = {}
 _SYNC_IN_FLIGHT = False
 _SYNC_PENDING = False
 _CH_SYNC_IN_FLIGHT = False
@@ -823,6 +824,282 @@ def record_scanned_channel(
         channel_url=channel_url,
         total_videos_scanned=total_videos,
     )
+
+
+def _safe_channel_file_stem(channel_key: str) -> str:
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", (channel_key or "ch").strip())[:90]
+
+
+def _local_scanned_channel_path(channel_key: str, settings: Settings) -> Path:
+    return settings.outputs_dir / "scanned_channels" / f"{_safe_channel_file_stem(channel_key)}.json"
+
+
+def _push_scanned_videos_to_cloud(channel_key: str, payload: Dict[str, Any], settings: Settings) -> None:
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if not token or not repo:
+        return
+    cloud_path = f"scanned_channels/{_safe_channel_file_stem(channel_key)}.json"
+    url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    for attempt in range(2):
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=25.0) as c:
+                sha = None
+                gr = c.get(url)
+                if gr.status_code == 200:
+                    sha = gr.json().get("sha")
+                req_body: Dict[str, Any] = {
+                    "message": f"Sync scanned channel {channel_key} ({len(payload.get('videos') or [])} videos)",
+                    "content": b64,
+                }
+                if sha:
+                    req_body["sha"] = sha
+                pr = c.put(url, json=req_body)
+                if pr.status_code in (200, 201):
+                    return
+                if pr.status_code == 409 and attempt == 0:
+                    continue
+                print(f"[ChannelStore] Scanned videos sync failed ({channel_key}): {pr.status_code}")
+                return
+        except Exception as exc:
+            print(f"[ChannelStore] Scanned videos sync error ({channel_key}): {exc}")
+            return
+
+
+def save_scanned_channel_videos(
+    settings: Settings,
+    channel_key: str,
+    platform: str,
+    videos: List[Any],
+) -> int:
+    """Persist full scanned channel video list to RAM, disk, and private GitHub Cloud for cross-device browsing."""
+    _ensure_mem_loaded(settings)
+    compact: List[Dict[str, Any]] = []
+    for idx, v in enumerate(videos[:500]):
+        if isinstance(v, dict):
+            vid = str(v.get("video_id") or v.get("bvid") or "").strip()
+            t_vi = str(v.get("title_vi") or v.get("title_zh") or vid).strip()
+            t_zh = str(v.get("title_zh") or t_vi).strip()
+            views = int(v.get("views") or 0)
+            comments = int(v.get("comments") or v.get("comments_count") or 0)
+            created = int(v.get("created") or 0)
+            duration = str(v.get("duration") or "")
+            url = str(v.get("url") or "")
+        else:
+            vid = str(getattr(v, "bvid", "") or "").strip()
+            t_vi = str(getattr(v, "title_vi", "") or getattr(v, "title_zh", "") or vid).strip()
+            t_zh = str(getattr(v, "title_zh", "") or t_vi).strip()
+            views = int(getattr(v, "views", 0) or 0)
+            comments = int(getattr(v, "comments_count", 0) or 0)
+            created = int(getattr(v, "created", 0) or 0)
+            duration = str(getattr(v, "duration", "") or "")
+            url = str(getattr(v, "url", "") or "")
+        if not vid:
+            continue
+        compact.append({
+            "video_id": vid,
+            "title_vi": t_vi[:220],
+            "title_zh": t_zh[:220],
+            "views": views,
+            "comments": comments,
+            "created": created,
+            "duration": duration[:16],
+            "url": url,
+            "scan_order": idx,
+        })
+
+    payload = {
+        "version": 1,
+        "channel_key": channel_key,
+        "platform": (platform or "").lower(),
+        "updated_at": _now_str(settings.timezone_offset_hours),
+        "videos": compact,
+    }
+    lp = _local_scanned_channel_path(channel_key, settings)
+    with _LOCK:
+        _MEM_SCANNED_VIDEOS[channel_key] = compact
+        _write_disk_json(lp, payload)
+    if is_dedup_cloud_enabled(settings):
+        threading.Thread(
+            target=_push_scanned_videos_to_cloud,
+            args=(channel_key, dict(payload), settings),
+            daemon=True,
+        ).start()
+    return len(compact)
+
+
+def load_scanned_channel_videos(settings: Settings, channel_key: str) -> List[Dict[str, Any]]:
+    """Load scanned videos for a channel: RAM (<0.1ms) -> disk (<1ms) -> private GitHub Cloud (~0.3s)."""
+    _ensure_mem_loaded(settings)
+    with _LOCK:
+        if channel_key in _MEM_SCANNED_VIDEOS:
+            return list(_MEM_SCANNED_VIDEOS[channel_key])
+
+    lp = _local_scanned_channel_path(channel_key, settings)
+    local_raw = _read_disk_json(lp)
+    if isinstance(local_raw.get("videos"), list):
+        vids = [x for x in local_raw["videos"] if isinstance(x, dict)]
+        with _LOCK:
+            _MEM_SCANNED_VIDEOS[channel_key] = vids
+        return list(vids)
+
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if token and repo:
+        cloud_path = f"scanned_channels/{_safe_channel_file_stem(channel_key)}.json"
+        url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=15.0) as c:
+                r = c.get(url)
+                if r.status_code == 200:
+                    b64 = r.json().get("content", "")
+                    if b64:
+                        parsed = json.loads(base64.b64decode(b64).decode("utf-8"))
+                        if isinstance(parsed, dict) and isinstance(parsed.get("videos"), list):
+                            vids = [x for x in parsed["videos"] if isinstance(x, dict)]
+                            with _LOCK:
+                                _MEM_SCANNED_VIDEOS[channel_key] = vids
+                                _write_disk_json(lp, parsed)
+                            return list(vids)
+        except Exception as exc:
+            print(f"[ChannelStore] Error reading scanned videos from Cloud ({channel_key}): {exc}")
+    return []
+
+
+def get_channel_full_videos(
+    settings: Settings,
+    channel_key: str,
+    sort_by: str = "time",
+    filter_mode: str = "all",
+) -> Dict[str, Any]:
+    """Merge scanned channel videos + translated videos, flag translated ones, and sort by time or views."""
+    _ensure_mem_loaded(settings)
+    scanned = load_scanned_channel_videos(settings, channel_key)
+
+    # Build lookup of all translated videos by (platform, video_id) and those belonging to this channel_key
+    trans_by_pvid: Dict[Tuple[str, str], Dict[str, Any]] = {}
+    channel_trans_list: List[Dict[str, Any]] = []
+    ch_meta: Dict[str, Any] = {}
+
+    with _LOCK:
+        ch_meta = dict(_MEM_CHANNELS.get(channel_key) or {})
+        for cache_key, entry in _MEM_INDEX.items():
+            if not isinstance(entry, dict):
+                continue
+            p, vid = _infer_platform(cache_key, entry)
+            raw_p = str(entry.get("docx_path") or "")
+            dp = Path(raw_p) if raw_p else None
+            exists = bool(dp and dp.exists())
+            rec_obj = {
+                "cache_key": cache_key,
+                "platform": p,
+                "video_id": vid,
+                "title_vi": str(entry.get("title_vi") or entry.get("title") or cache_key),
+                "url": str(entry.get("resolved_url") or ""),
+                "updated_at": str(entry.get("updated_at") or ""),
+                "has_file": exists,
+                "download_url": f"/api/files/{dp.parent.name}/{dp.name}" if exists and dp else "",
+            }
+            trans_by_pvid[(p, vid)] = rec_obj
+
+            ch_id = str(entry.get("channel_id") or "").strip()
+            ch_name = str(entry.get("channel_name") or "").strip()
+            ch_url = str(entry.get("channel_url") or "").strip()
+            ck = _make_channel_key(p, ch_id, ch_name, ch_url) if (ch_id or ch_name or ch_url) else f"{p}::unknown"
+            if ck == channel_key:
+                channel_trans_list.append(rec_obj)
+
+    platform = str(ch_meta.get("platform") or channel_key.split("::", 1)[0]).lower()
+    merged: List[Dict[str, Any]] = []
+    seen_vids = set()
+
+    # 1. Start with all scanned videos from Cloud (preserving scan order & views/timestamps)
+    for idx, sv in enumerate(scanned):
+        vid = str(sv.get("video_id") or "").strip()
+        if not vid or vid in seen_vids:
+            continue
+        seen_vids.add(vid)
+        tr = trans_by_pvid.get((platform, vid))
+        created_ts = int(sv.get("created") or 0)
+        date_str = ""
+        if created_ts > 0:
+            try:
+                date_str = datetime.fromtimestamp(
+                    created_ts, tz=timezone(timedelta(hours=settings.timezone_offset_hours))
+                ).strftime("%d/%m/%Y")
+            except Exception:
+                date_str = ""
+        merged.append({
+            "video_id": vid,
+            "title_vi": (tr["title_vi"] if tr else "") or str(sv.get("title_vi") or sv.get("title_zh") or vid),
+            "views": int(sv.get("views") or 0),
+            "comments": int(sv.get("comments") or 0),
+            "created": created_ts,
+            "date_str": date_str,
+            "duration": str(sv.get("duration") or ""),
+            "url": str(sv.get("url") or (tr["url"] if tr else "")),
+            "is_translated": tr is not None,
+            "cache_key": tr["cache_key"] if tr else "",
+            "updated_at": tr["updated_at"] if tr else "",
+            "download_url": tr["download_url"] if tr else "",
+            "scan_order": int(sv.get("scan_order", idx)),
+        })
+
+    # 2. Append any translated videos belonging to this channel that weren't in the scanned list
+    for tr in channel_trans_list:
+        vid = tr["video_id"]
+        if vid in seen_vids:
+            continue
+        seen_vids.add(vid)
+        ts_val = 0
+        if tr["updated_at"]:
+            try:
+                ts_val = int(datetime.strptime(tr["updated_at"][:19], "%Y-%m-%d %H:%M:%S").timestamp())
+            except Exception:
+                ts_val = 0
+        merged.append({
+            "video_id": vid,
+            "title_vi": tr["title_vi"],
+            "views": 0,
+            "comments": 0,
+            "created": ts_val,
+            "date_str": tr["updated_at"][:10],
+            "duration": "",
+            "url": tr["url"],
+            "is_translated": True,
+            "cache_key": tr["cache_key"],
+            "updated_at": tr["updated_at"],
+            "download_url": tr["download_url"],
+            "scan_order": 999999,
+        })
+
+    total_all = len(merged)
+    total_translated = sum(1 for x in merged if x["is_translated"])
+
+    if (filter_mode or "").strip().lower() == "translated":
+        merged = [x for x in merged if x["is_translated"]]
+
+    s_mode = (sort_by or "time").strip().lower()
+    if s_mode == "views":
+        merged.sort(key=lambda x: (-int(x["views"]), -int(x["created"]), int(x["scan_order"])))
+    else:
+        # Sort newest first: items with valid timestamp first (descending), preserving scan_order for equal/0 timestamps
+        merged.sort(key=lambda x: (0 if x["created"] > 0 else 1, -int(x["created"]), int(x["scan_order"])))
+
+    return {
+        "channel_key": channel_key,
+        "platform": platform,
+        "channel_name": str(ch_meta.get("channel_name") or ""),
+        "channel_url": str(ch_meta.get("channel_url") or ""),
+        "total_all": total_all,
+        "total_translated": total_translated,
+        "total_scanned": len(scanned),
+        "sort_by": s_mode,
+        "filter_mode": (filter_mode or "all").lower(),
+        "videos": merged,
+    }
 
 
 def get_channel_stats(
