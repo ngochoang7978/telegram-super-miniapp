@@ -69,7 +69,7 @@ def _extract_first_url(raw: str) -> str:
 
 
 def detect_channel_platform(raw_input: str, platform_hint: str = "auto") -> Tuple[str, str]:
-    """Detect target platform ('bilibili'|'youtube'|'tiktok'|'facebook') and normalized URL/input."""
+    """Detect target platform ('bilibili'|'douyin'|'youtube'|'tiktok'|'facebook') and normalized URL/input."""
     hint = (platform_hint or "auto").strip().lower()
     raw = (raw_input or "").strip()
     url = _extract_first_url(raw)
@@ -77,6 +77,8 @@ def detect_channel_platform(raw_input: str, platform_hint: str = "auto") -> Tupl
 
     if "bilibili.com" in low or "b23.tv" in low:
         return "bilibili", url
+    if "douyin.com" in low or "iesdouyin.com" in low:
+        return "douyin", url
     if "youtube.com" in low or "youtu.be" in low:
         return "youtube", url
     if "tiktok.com" in low:
@@ -84,8 +86,13 @@ def detect_channel_platform(raw_input: str, platform_hint: str = "auto") -> Tupl
     if "facebook.com" in low or "fb.com" in low or "fb.watch" in low:
         return "facebook", url
 
-    if hint in ("youtube", "tiktok", "facebook", "bilibili"):
+    if raw.startswith("MS4wLjAB"):
+        return "douyin", f"https://www.douyin.com/user/{raw.split()[0]}"
+
+    if hint in ("douyin", "youtube", "tiktok", "facebook", "bilibili"):
         handle = raw.strip().lstrip("@")
+        if hint == "douyin":
+            return "douyin", (raw if raw.startswith("http") else f"https://www.douyin.com/user/{handle}")
         if hint == "youtube":
             return "youtube", f"https://www.youtube.com/@{handle}/videos"
         if hint == "tiktok":
@@ -100,7 +107,7 @@ def detect_channel_platform(raw_input: str, platform_hint: str = "auto") -> Tupl
         return "tiktok", f"https://www.tiktok.com/{raw}"
 
     raise ValueError(
-        "Không nhận diện được nền tảng kênh. Hãy dán link kênh Bilibili, YouTube, TikTok hoặc Facebook "
+        "Không nhận diện được nền tảng kênh. Hãy dán link kênh Bilibili, Douyin, YouTube, TikTok hoặc Facebook "
         "(hoặc chọn nền tảng rồi nhập @handle / UID)."
     )
 
@@ -682,6 +689,217 @@ def _scan_facebook_channel(
     )
 
 
+# ---------------------------------------------------------------------------
+# Douyin Channel Scanner via Apify (Strictly channel metadata ONLY — 0 video downloads!)
+# ---------------------------------------------------------------------------
+def _resolve_douyin_profile_url(raw_url: str) -> Tuple[str, str]:
+    """Resolve v.douyin.com / iesdouyin share user links into canonical https://www.douyin.com/user/<sec_uid>."""
+    u = (raw_url or "").strip()
+    sec_m = re.search(r"(?:douyin\.com/user/|sec_uid=)(MS4wLjAB[0-9A-Za-z_-]+)", u)
+    if sec_m:
+        sec_uid = sec_m.group(1)
+        return f"https://www.douyin.com/user/{sec_uid}", sec_uid
+
+    if "v.douyin.com" in u.lower() or "iesdouyin.com" in u.lower():
+        try:
+            with httpx.Client(
+                headers={"User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15"},
+                follow_redirects=True,
+                timeout=15.0,
+            ) as c:
+                r = c.get(u)
+                final_u = str(r.url)
+                sec_m2 = re.search(r"(?:douyin\.com/user/|sec_uid=)(MS4wLjAB[0-9A-Za-z_-]+)", final_u)
+                if sec_m2:
+                    sec_uid = sec_m2.group(1)
+                    return f"https://www.douyin.com/user/{sec_uid}", sec_uid
+                # If user accidentally pasted a single Douyin video link, grab the creator's sec_uid from the video page!
+                sec_m3 = re.search(r'"sec_uid":"(MS4wLjAB[0-9A-Za-z_-]+)"', r.text)
+                if sec_m3:
+                    sec_uid = sec_m3.group(1)
+                    return f"https://www.douyin.com/user/{sec_uid}", sec_uid
+                return final_u, ""
+        except Exception:
+            pass
+    return u, ""
+
+
+def _parse_apify_douyin_items(items: List[Dict[str, Any]], fallback_sec_uid: str, limit: int) -> ChannelScanResult:
+    channel_name = ""
+    sec_uid = fallback_sec_uid
+    videos: List[ChannelVideo] = []
+    seen_ids = set()
+
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        item_type = str(it.get("type") or "").lower()
+        if item_type == "user":
+            if it.get("nickname") and not channel_name:
+                channel_name = str(it["nickname"]).strip()
+            if it.get("secUid") and not sec_uid:
+                sec_uid = str(it["secUid"]).strip()
+            continue
+
+        vid = str(it.get("awemeId") or it.get("aweme_id") or it.get("id") or "").strip()
+        if not vid or vid in seen_ids:
+            continue
+        seen_ids.add(vid)
+
+        if not channel_name:
+            author_meta = it.get("authorMeta") if isinstance(it.get("authorMeta"), dict) else {}
+            author_obj = it.get("author") if isinstance(it.get("author"), dict) else {}
+            channel_name = str(
+                it.get("authorName")
+                or author_meta.get("name")
+                or author_obj.get("nickname")
+                or ""
+            ).strip()
+        if not sec_uid:
+            author_meta = it.get("authorMeta") if isinstance(it.get("authorMeta"), dict) else {}
+            sec_uid = str(it.get("authorSecUid") or author_meta.get("secUid") or "").strip()
+
+        title = str(it.get("title") or it.get("description") or it.get("desc") or it.get("text") or vid).strip()
+        title = re.sub(r"\s+", " ", title).strip()
+
+        stats = it.get("statistics") if isinstance(it.get("statistics"), dict) else {}
+        plays_or_likes = int(
+            it.get("plays")
+            or stats.get("playCount")
+            or stats.get("play_count")
+            or it.get("likes")
+            or stats.get("diggCount")
+            or stats.get("digg_count")
+            or 0
+        )
+        comments = int(
+            it.get("comments")
+            or stats.get("commentCount")
+            or stats.get("comment_count")
+            or 0
+        )
+
+        raw_dur = it.get("duration") or (it.get("videoMeta") or {}).get("duration") or 0
+        try:
+            dur_val = float(raw_dur or 0)
+            dur_sec = dur_val / 1000.0 if dur_val > 10000 else dur_val
+        except (TypeError, ValueError):
+            dur_sec = 0.0
+
+        created_ts = int(it.get("createTimestamp") or it.get("create_time") or 0)
+        if not created_ts and isinstance(it.get("createTime"), (int, float)):
+            created_ts = int(it["createTime"])
+        elif not created_ts and isinstance(it.get("createTime"), str):
+            try:
+                created_ts = int(datetime.fromisoformat(it["createTime"].replace("Z", "+00:00")).timestamp())
+            except Exception:
+                created_ts = 0
+
+        vurl = str(it.get("url") or "").strip()
+        if not vurl.startswith("http"):
+            vurl = f"https://www.douyin.com/video/{vid}"
+
+        videos.append(
+            ChannelVideo(
+                bvid=vid,
+                aid=0,
+                title_zh=title,
+                views=plays_or_likes,
+                comments_count=comments,
+                created=created_ts,
+                duration=_format_duration_sec(dur_sec),
+                url=vurl,
+            )
+        )
+        if len(videos) >= limit:
+            break
+
+    return ChannelScanResult(
+        mid=0,
+        channel_name=channel_name or sec_uid or "Douyin",
+        videos=videos,
+        platform="douyin",
+        channel_id=sec_uid or channel_name[:32],
+    )
+
+
+def _scan_douyin_apify(
+    raw_url: str,
+    settings: Settings,
+    progress_cb: Optional[ProgressCallback] = None,
+) -> ChannelScanResult:
+    token = (settings.apify_token or "").strip()
+    if not token:
+        raise RuntimeError("Chưa cấu hình APIFY_TOKEN trên máy chủ để quét kênh Douyin.")
+
+    max_videos = int(settings.max_videos or 0)
+    limit = max_videos if max_videos > 0 else 50
+
+    if progress_cb:
+        progress_cb("scan", 0, limit, "kênh Douyin (Apify)")
+
+    profile_url, sec_uid = _resolve_douyin_profile_url(raw_url)
+    last_err = ""
+
+    # Primary Actor: memo23~douyin-scraper ($0.003/video, strictly metadata only — ZERO video downloads!)
+    attempts = [
+        (
+            "memo23~douyin-scraper",
+            {
+                "startUrls": [{"url": profile_url}],
+                "includeUserPosts": True,
+                "maxUserPosts": limit,
+                "maxItems": limit + 1,
+                "includeComments": False,
+                "downloadVideos": False,
+                "downloadCovers": False,
+                "downloadSlideshowImages": False,
+                "includePlayCounts": False,
+                "includeDanmaku": False,
+                "includeRelatedVideos": False,
+            },
+        ),
+        (
+            "natanielsantos~douyin-scraper",
+            {
+                "profileUrls": [profile_url],
+                "maxItemsPerUrl": limit,
+                "scrapePlayCount": False,
+                "scrapeAdditionalUserInfo": False,
+                "shouldDownloadVideos": False,
+                "shouldDownloadCovers": False,
+            },
+        ),
+    ]
+
+    with httpx.Client(timeout=140.0) as client:
+        for actor_id, payload in attempts:
+            try:
+                resp = client.post(
+                    f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items",
+                    params={"token": token, "timeout": 120, "memory": 256},
+                    json=payload,
+                )
+                if resp.status_code not in (200, 201):
+                    last_err = f"{actor_id} HTTP {resp.status_code}: {resp.text[:160]}"
+                    continue
+                items = resp.json()
+                if not isinstance(items, list) or not items:
+                    last_err = f"{actor_id} trả về danh sách trống"
+                    continue
+                res = _parse_apify_douyin_items(items, sec_uid, limit)
+                if res.videos:
+                    if progress_cb:
+                        progress_cb("scan", len(res.videos), len(res.videos), "kênh Douyin")
+                    return res
+                last_err = f"{actor_id} không trích xuất được video nào"
+            except Exception as exc:
+                last_err = f"{actor_id}: {exc}"
+                continue
+
+    raise RuntimeError(f"Không quét được kênh Douyin qua Apify ({last_err}).")
+
+
 def scan_any_channel(
     channel_input: str,
     settings: Settings,
@@ -689,7 +907,7 @@ def scan_any_channel(
     progress_cb: Optional[ProgressCallback] = None,
     use_cache: bool = True,
 ) -> ChannelScanResult:
-    """Unified ultra-fast channel scanner (Bilibili, YouTube InnerTube/yt-dlp, TikTok, Facebook parallel /videos+/reels)."""
+    """Unified ultra-fast channel scanner (Bilibili, Douyin via Apify, YouTube InnerTube/yt-dlp, TikTok, Facebook)."""
     platform, normalized = detect_channel_platform(channel_input, platform_hint=platform_hint)
     limit = int(settings.max_videos or 0)
 
@@ -704,6 +922,8 @@ def scan_any_channel(
         res = scan_bilibili_channel(normalized, settings, progress_cb=progress_cb)
         res.platform = "bilibili"
         res.channel_id = str(res.mid)
+    elif platform == "douyin":
+        res = _scan_douyin_apify(normalized, settings, progress_cb=progress_cb)
     elif platform == "youtube":
         eff_limit = limit if limit > 0 else 150
         res = _scan_youtube_innertube(normalized, eff_limit, progress_cb=progress_cb)

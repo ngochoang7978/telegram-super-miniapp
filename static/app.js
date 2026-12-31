@@ -403,8 +403,9 @@
 
   // --- Tab 2: Multi-Platform Channel Scanner (Bilibili · YouTube · TikTok · Facebook) ---
   const SCAN_PLACEHOLDERS = {
-    auto: "Dán link kênh Bilibili, YouTube, TikTok, Facebook...",
+    auto: "Dán link kênh Bilibili, Douyin, YouTube, TikTok, Facebook...",
     bilibili: "Link space.bilibili.com/... hoặc UID số...",
+    douyin: "Link douyin.com/user/... hoặc link chia sẻ v.douyin.com/...",
     youtube: "Link youtube.com/@kênh hoặc @handle...",
     tiktok: "Link tiktok.com/@kênh hoặc @username...",
     facebook: "Link facebook.com/tenpage/videos...",
@@ -1047,7 +1048,7 @@
 
     list.innerHTML = state.channelsCache.map((ch) => {
       const isOpen = state.openChannelKey === ch.channel_key;
-      const canScan = ch.channel_url && ["bilibili", "youtube", "tiktok", "facebook"].includes(ch.platform);
+      const canScan = ch.channel_url && ["bilibili", "douyin", "youtube", "tiktok", "facebook"].includes(ch.platform);
 
       let bodyHtml = "";
       if (isOpen) {

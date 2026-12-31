@@ -54,11 +54,12 @@ class Settings:
     space_url: str = ""  # e.g. https://<user>-<space>.hf.space
     webhook_secret: str = ""
 
-    # Optional Cloud Persistence (Private GitHub Data Repo / Supabase)
+    # Optional Cloud Persistence (Private GitHub Data Repo / Supabase) & Apify Douyin Scanner
     supabase_url: str = ""
     supabase_key: str = ""
     github_data_token: str = ""
     github_data_repo: str = ""
+    apify_token: str = ""
 
     # Engine tuning
     max_comments: int = 40
@@ -134,6 +135,7 @@ def get_settings() -> Settings:
         supabase_key=os.getenv("SUPABASE_KEY", "").strip(),
         github_data_token=os.getenv("GITHUB_DATA_TOKEN", "").strip(),
         github_data_repo=os.getenv("GITHUB_DATA_REPO", "").strip(),
+        apify_token=os.getenv("APIFY_TOKEN", "").strip(),
         max_comments=_env_int("MAX_COMMENTS", 40),
         max_videos=_env_int("MAX_VIDEOS", 0),
         timezone_offset_hours=_env_int("TIMEZONE_OFFSET_HOURS", 7),

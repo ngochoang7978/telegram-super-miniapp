@@ -462,7 +462,7 @@ def _run_scan_job(
         if not scan.videos:
             raise RuntimeError("Không tìm thấy video nào từ kênh này.")
 
-        plat_labels = {"bilibili": "Bilibili", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
+        plat_labels = {"bilibili": "Bilibili", "douyin": "Douyin", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
         plat_label = plat_labels.get(scan.platform, scan.platform.upper())
 
         api_calls = 0
@@ -488,6 +488,8 @@ def _run_scan_job(
         if not ch_url_save.startswith("http"):
             if scan.platform == "bilibili" and ch_id_display:
                 ch_url_save = f"https://space.bilibili.com/{ch_id_display}"
+            elif scan.platform == "douyin" and ch_id_display:
+                ch_url_save = f"https://www.douyin.com/user/{ch_id_display}"
             elif scan.platform == "youtube" and ch_id_display:
                 ch_url_save = (
                     f"https://www.youtube.com/{ch_id_display}"

@@ -47,7 +47,7 @@ def build_channel_excel(scan: ChannelScanResult, outputs_dir: Path) -> Path:
     headers: Sequence[str] = [
         "STT",
         "Tiêu đề (Tiếng Việt)",
-        "Lượt xem",
+        "Lượt xem / Tim",
         "Bình luận / Tương tác",
         "Ngày đăng",
         "Thời lượng",
@@ -68,7 +68,7 @@ def build_channel_excel(scan: ChannelScanResult, outputs_dir: Path) -> Path:
         ])
 
     stamp = datetime.now(tz=VN_TZ).strftime("%Y%m%d_%H%M")
-    plat_map = {"bilibili": "Bilibili", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
+    plat_map = {"bilibili": "Bilibili", "douyin": "Douyin", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
     plat_label = plat_map.get(str(getattr(scan, "platform", "bilibili")).lower(), "Channel")
     ch_id = _safe_filename(str(getattr(scan, "channel_id", "") or scan.mid or "ch"))[:24]
     safe_name = _safe_filename(scan.channel_name_vi or scan.channel_name or ch_id)
