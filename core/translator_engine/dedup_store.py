@@ -7,6 +7,7 @@ import gzip
 import json
 import re
 import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -54,6 +55,7 @@ _TRACKING_PARAMS = {
 _DEDUP_CLOUD_FILE = "dedup_registry.json"
 _CHANNELS_CLOUD_FILE = "channels_registry.json"
 _LOCK = threading.RLock()
+_GH_WRITE_LOCK = threading.Lock()
 _MEM_OUTPUTS_DIR: Optional[Path] = None
 _MEM_INDEX: Dict[str, Any] = {}
 _MEM_ALIASES: Dict[str, str] = {}
@@ -101,6 +103,46 @@ def _gh_headers(token: str) -> Dict[str, str]:
         "X-GitHub-Api-Version": "2022-11-28",
         "User-Agent": "telegram-super-miniapp-dedup",
     }
+
+
+def _gh_put_file(
+    token: str,
+    repo: str,
+    cloud_path: str,
+    raw_bytes: bytes,
+    message: str,
+    timeout: float = 25.0,
+) -> bool:
+    """Serialized, conflict-safe GitHub Contents API write (prevents concurrent 409 commit drops)."""
+    url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+    b64 = base64.b64encode(raw_bytes).decode("ascii")
+    delays = (0.6, 1.5, 3.0)
+    with _GH_WRITE_LOCK:
+        for attempt in range(len(delays) + 1):
+            try:
+                with httpx.Client(headers=_gh_headers(token), timeout=timeout) as c:
+                    sha = None
+                    gr = c.get(url)
+                    if gr.status_code == 200:
+                        sha = gr.json().get("sha")
+                    req_body: Dict[str, Any] = {"message": message, "content": b64}
+                    if sha:
+                        req_body["sha"] = sha
+                    pr = c.put(url, json=req_body)
+                    if pr.status_code in (200, 201):
+                        return True
+                    if pr.status_code in (409, 422, 500, 502, 503, 504) and attempt < len(delays):
+                        time.sleep(delays[attempt])
+                        continue
+                    print(f"[CloudSync] PUT {cloud_path} failed: {pr.status_code} {pr.text[:200]}")
+                    return False
+            except Exception as exc:
+                if attempt < len(delays):
+                    time.sleep(delays[attempt])
+                    continue
+                print(f"[CloudSync] PUT {cloud_path} error: {exc}")
+                return False
+    return False
 
 
 def is_dedup_cloud_enabled(settings: Settings) -> bool:
@@ -221,34 +263,15 @@ def _push_dedup_snapshot_sync(settings: Settings) -> bool:
         {"version": 1, "index": compact_index, "aliases": compact_aliases},
         ensure_ascii=False,
         separators=(",", ":"),
+    ).encode("utf-8")
+    return _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=_DEDUP_CLOUD_FILE,
+        raw_bytes=body,
+        message=f"Sync dedup registry ({len(compact_index)} videos)",
+        timeout=25.0,
     )
-    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-    url = f"https://api.github.com/repos/{repo}/contents/{_DEDUP_CLOUD_FILE}"
-
-    for attempt in range(2):
-        try:
-            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
-                sha = None
-                gr = c.get(url)
-                if gr.status_code == 200:
-                    sha = gr.json().get("sha")
-                payload: Dict[str, Any] = {
-                    "message": f"Sync dedup registry ({len(compact_index)} videos)",
-                    "content": b64,
-                }
-                if sha:
-                    payload["sha"] = sha
-                pr = c.put(url, json=payload)
-                if pr.status_code in (200, 201):
-                    return True
-                if pr.status_code == 409 and attempt == 0:
-                    continue
-                print(f"[DedupStore] Cloud sync failed: {pr.status_code} {pr.text[:200]}")
-                return False
-        except Exception as exc:
-            print(f"[DedupStore] Cloud sync error: {exc}")
-            return False
-    return False
 
 
 def _schedule_cloud_sync(settings: Settings) -> None:
@@ -472,29 +495,15 @@ def _push_article_to_cloud(cache_key: str, payload: Dict[str, Any], settings: Se
     if not token or not repo:
         return
     cloud_path = f"articles/{_safe_article_filename(cache_key)}.json"
-    url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-    for attempt in range(2):
-        try:
-            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
-                sha = None
-                gr = c.get(url)
-                if gr.status_code == 200:
-                    sha = gr.json().get("sha")
-                req_body: Dict[str, Any] = {"message": f"Save article {cache_key}", "content": b64}
-                if sha:
-                    req_body["sha"] = sha
-                pr = c.put(url, json=req_body)
-                if pr.status_code in (200, 201):
-                    return
-                if pr.status_code == 409 and attempt == 0:
-                    continue
-                print(f"[DedupStore] Article sync failed ({cache_key}): {pr.status_code}")
-                return
-        except Exception as exc:
-            print(f"[DedupStore] Article sync error ({cache_key}): {exc}")
-            return
+    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=cloud_path,
+        raw_bytes=body,
+        message=f"Save article {cache_key}",
+        timeout=25.0,
+    )
 
 
 def save_article_content(cache_key: str, payload: Dict[str, Any], settings: Settings) -> None:
@@ -695,29 +704,15 @@ def _push_channels_sync(settings: Settings) -> bool:
         return False
     with _LOCK:
         snap = dict(_MEM_CHANNELS)
-    body = json.dumps({"version": 1, "channels": snap}, ensure_ascii=False, separators=(",", ":"))
-    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-    url = f"https://api.github.com/repos/{repo}/contents/{_CHANNELS_CLOUD_FILE}"
-    for attempt in range(2):
-        try:
-            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
-                sha = None
-                gr = c.get(url)
-                if gr.status_code == 200:
-                    sha = gr.json().get("sha")
-                payload: Dict[str, Any] = {"message": f"Sync channels ({len(snap)})", "content": b64}
-                if sha:
-                    payload["sha"] = sha
-                pr = c.put(url, json=payload)
-                if pr.status_code in (200, 201):
-                    return True
-                if pr.status_code == 409 and attempt == 0:
-                    continue
-                return False
-        except Exception as exc:
-            print(f"[ChannelStore] Cloud sync error: {exc}")
-            return False
-    return False
+    body = json.dumps({"version": 1, "channels": snap}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=_CHANNELS_CLOUD_FILE,
+        raw_bytes=body,
+        message=f"Sync channels ({len(snap)})",
+        timeout=25.0,
+    )
 
 
 def _schedule_channels_sync(settings: Settings) -> None:
@@ -842,33 +837,16 @@ def _push_scanned_videos_to_cloud(channel_key: str, payload: Dict[str, Any], set
         return
     # Store gzip-compressed JSON so 3,000-5,000 videos take only ~120-200 KB on GitHub Cloud!
     cloud_path = f"scanned_channels/{_safe_channel_file_stem(channel_key)}.json.gz"
-    url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
     raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
-    b64 = base64.b64encode(gz_bytes).decode("ascii")
-    for attempt in range(2):
-        try:
-            with httpx.Client(headers=_gh_headers(token), timeout=30.0) as c:
-                sha = None
-                gr = c.get(url)
-                if gr.status_code == 200:
-                    sha = gr.json().get("sha")
-                req_body: Dict[str, Any] = {
-                    "message": f"Sync scanned channel {channel_key} ({len(payload.get('videos') or [])} videos, gz)",
-                    "content": b64,
-                }
-                if sha:
-                    req_body["sha"] = sha
-                pr = c.put(url, json=req_body)
-                if pr.status_code in (200, 201):
-                    return
-                if pr.status_code == 409 and attempt == 0:
-                    continue
-                print(f"[ChannelStore] Scanned videos sync failed ({channel_key}): {pr.status_code}")
-                return
-        except Exception as exc:
-            print(f"[ChannelStore] Scanned videos sync error ({channel_key}): {exc}")
-            return
+    _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=cloud_path,
+        raw_bytes=gz_bytes,
+        message=f"Sync scanned channel {channel_key} ({len(payload.get('videos') or [])} videos, gz)",
+        timeout=30.0,
+    )
 
 
 def save_scanned_channel_videos(
