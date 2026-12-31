@@ -309,8 +309,10 @@ def _scan_youtube_innertube(
         "Accept-Language": "en-US,en;q=0.9",
         "Cookie": "CONSENT=YES+cb.20210328-17-p0.en+FX+667; SOCS=CAI",
     }
+    eff_limit = min(limit, 5000) if limit > 0 else 5000
+    max_pages = min(200, max(12, (eff_limit // 25) + 6))
     try:
-        with httpx.Client(headers=headers, follow_redirects=True, timeout=15.0) as c:
+        with httpx.Client(headers=headers, follow_redirects=True, timeout=25.0) as c:
             r = c.get(target_url)
             if r.status_code != 200:
                 return None
@@ -336,11 +338,11 @@ def _scan_youtube_innertube(
             _walk_yt_videos(initial, videos, seen, continuations)
 
             if progress_cb and videos:
-                progress_cb("scan", min(len(videos), limit), limit, "kênh YouTube")
+                progress_cb("scan", min(len(videos), eff_limit), eff_limit if limit > 0 else 0, "kênh YouTube")
 
-            # Paginate via InnerTube /youtubei/v1/browse if we need more than ~30 videos
+            # Paginate via InnerTube /youtubei/v1/browse (supports 1,000 - 5,000 videos cleanly!)
             page_guard = 0
-            while len(videos) < limit and continuations and api_key and page_guard < 8:
+            while len(videos) < eff_limit and continuations and api_key and page_guard < max_pages:
                 page_guard += 1
                 tok = continuations.pop(0)
                 payload = {
@@ -354,19 +356,24 @@ def _scan_youtube_innertube(
                     },
                     "continuation": tok,
                 }
-                pr = c.post(
-                    f"https://www.youtube.com/youtubei/v1/browse?key={api_key}",
-                    json=payload,
-                    headers={"Content-Type": "application/json", "Origin": "https://www.youtube.com"},
-                )
-                if pr.status_code != 200:
+                try:
+                    pr = c.post(
+                        f"https://www.youtube.com/youtubei/v1/browse?key={api_key}",
+                        json=payload,
+                        headers={"Content-Type": "application/json", "Origin": "https://www.youtube.com"},
+                    )
+                    if pr.status_code != 200:
+                        break
+                    before = len(videos)
+                    _walk_yt_videos(pr.json(), videos, seen, continuations)
+                except Exception:
                     break
-                before = len(videos)
-                _walk_yt_videos(pr.json(), videos, seen, continuations)
                 if progress_cb:
-                    progress_cb("scan", min(len(videos), limit), limit, "kênh YouTube")
+                    progress_cb("scan", min(len(videos), eff_limit), eff_limit if limit > 0 else 0, "kênh YouTube")
                 if len(videos) == before:
                     break
+                if page_guard > 15:
+                    time.sleep(0.15)
 
             if not videos:
                 return None
@@ -374,7 +381,7 @@ def _scan_youtube_innertube(
             return ChannelScanResult(
                 mid=0,
                 channel_name=channel_name or target_url,
-                videos=videos[:limit],
+                videos=videos[:eff_limit],
                 platform="youtube",
                 channel_id=channel_id or channel_name[:24],
             )
@@ -390,7 +397,7 @@ def _scan_ytdlp_channel(
 ) -> ChannelScanResult:
     target_url = _normalize_youtube_url(url) if platform == "youtube" else url
     max_videos = int(settings.max_videos or 0)
-    limit = max_videos if max_videos > 0 else 150
+    limit = min(max_videos, 5000) if max_videos > 0 else 3000
 
     label = "YouTube" if platform == "youtube" else "TikTok"
     if progress_cb:
@@ -856,7 +863,8 @@ def _scan_douyin_apify(
         raise RuntimeError("Chưa cấu hình APIFY_TOKEN trên máy chủ để quét kênh Douyin.")
 
     max_videos = int(settings.max_videos or 0)
-    limit = max_videos if max_videos > 0 else 50
+    # 0 = full scan capped at 3000 (protects against runaway Apify billing while supporting >1000 videos)
+    limit = min(max_videos, 3000) if max_videos > 0 else 1000
 
     if progress_cb:
         progress_cb("scan", 0, limit, "kênh Douyin (Apify)")
@@ -895,21 +903,60 @@ def _scan_douyin_apify(
         ),
     ]
 
-    with httpx.Client(timeout=140.0) as client:
+    # Use Async Run + Polling so >500-3000 video channels never hit the 120s sync HTTP timeout!
+    actor_timeout = min(600, max(180, int(limit * 0.45)))
+    memory_mb = 512 if limit > 300 else 256
+
+    with httpx.Client(timeout=35.0) as client:
         for actor_id, payload in attempts:
             try:
-                resp = client.post(
-                    f"https://api.apify.com/v2/acts/{actor_id}/run-sync-get-dataset-items",
-                    params={"token": token, "timeout": 120, "memory": 256},
+                start_r = client.post(
+                    f"https://api.apify.com/v2/acts/{actor_id}/runs",
+                    params={"token": token, "timeout": actor_timeout, "memory": memory_mb},
                     json=payload,
                 )
-                if resp.status_code not in (200, 201):
-                    last_err = f"{actor_id} HTTP {resp.status_code}: {resp.text[:160]}"
+                if start_r.status_code not in (200, 201):
+                    last_err = f"{actor_id} HTTP {start_r.status_code}: {start_r.text[:160]}"
                     continue
-                items = resp.json()
+
+                run_data = (start_r.json().get("data") or {})
+                run_id = str(run_data.get("id") or "")
+                dataset_id = str(run_data.get("defaultDatasetId") or "")
+                if not run_id or not dataset_id:
+                    last_err = f"{actor_id} không trả về run_id/dataset_id"
+                    continue
+
+                deadline = time.time() + actor_timeout + 30
+                status = str(run_data.get("status") or "RUNNING")
+                while status in ("READY", "RUNNING") and time.time() < deadline:
+                    time.sleep(3.0)
+                    sr = client.get(f"https://api.apify.com/v2/actor-runs/{run_id}", params={"token": token})
+                    if sr.status_code == 200:
+                        status = str((sr.json().get("data") or {}).get("status") or status)
+                    if progress_cb:
+                        try:
+                            dr = client.get(f"https://api.apify.com/v2/datasets/{dataset_id}", params={"token": token})
+                            if dr.status_code == 200:
+                                cnt = int((dr.json().get("data") or {}).get("itemCount") or 0)
+                                progress_cb("scan", min(cnt, limit), limit, "kênh Douyin (Apify)")
+                        except Exception:
+                            pass
+
+                # Even if TIMED-OUT or ABORTED, still fetch whatever partial items were scraped!
+                items_r = client.get(
+                    f"https://api.apify.com/v2/datasets/{dataset_id}/items",
+                    params={"token": token, "clean": "true", "limit": limit + 10},
+                    timeout=60.0,
+                )
+                if items_r.status_code not in (200, 201):
+                    last_err = f"{actor_id} dataset HTTP {items_r.status_code} (status={status})"
+                    continue
+
+                items = items_r.json()
                 if not isinstance(items, list) or not items:
-                    last_err = f"{actor_id} trả về danh sách trống"
+                    last_err = f"{actor_id} trả về danh sách trống (status={status})"
                     continue
+
                 res = _parse_apify_douyin_items(items, sec_uid, limit)
                 if res.videos:
                     if progress_cb:
@@ -930,7 +977,7 @@ def scan_any_channel(
     progress_cb: Optional[ProgressCallback] = None,
     use_cache: bool = True,
 ) -> ChannelScanResult:
-    """Unified ultra-fast channel scanner (Bilibili, Douyin via Apify, YouTube InnerTube/yt-dlp, TikTok, Facebook)."""
+    """Unified ultra-fast channel scanner (Bilibili, Douyin via Apify Async, YouTube InnerTube/yt-dlp, TikTok, Facebook)."""
     platform, normalized = detect_channel_platform(channel_input, platform_hint=platform_hint)
     limit = int(settings.max_videos or 0)
 
@@ -948,7 +995,7 @@ def scan_any_channel(
     elif platform == "douyin":
         res = _scan_douyin_apify(normalized, settings, progress_cb=progress_cb)
     elif platform == "youtube":
-        eff_limit = limit if limit > 0 else 150
+        eff_limit = min(limit, 5000) if limit > 0 else 5000
         res = _scan_youtube_innertube(normalized, eff_limit, progress_cb=progress_cb)
         if res is None:
             res = _scan_ytdlp_channel("youtube", normalized, settings, progress_cb=progress_cb)

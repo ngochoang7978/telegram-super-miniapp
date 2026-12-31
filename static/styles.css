@@ -650,6 +650,18 @@ textarea:focus, input:focus, select:focus {
 .kw-del-btn:active { border-color: var(--red); color: var(--red); }
 
 /* Scanned Channel Videos Controls in Kho */
+.scan-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+.ch-search-input {
+  width: 100%;
+  padding: 8px 10px;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
 .ch-controls {
   display: flex;
   flex-wrap: wrap;

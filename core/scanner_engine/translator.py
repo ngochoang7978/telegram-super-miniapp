@@ -199,12 +199,32 @@ def _build_prompt(batch: List[Tuple[int, str]]) -> str:
     )
 
 
+def _select_priority_video_indices(videos: List[Any], max_count: int) -> set:
+    """Pick up to max_count highest-value videos: half newest + half highest-view."""
+    n = len(videos)
+    if max_count <= 0 or n <= max_count:
+        return set(range(n))
+    half = max_count // 2
+    by_time = sorted(
+        range(n),
+        key=lambda i: (0 if int(getattr(videos[i], "created", 0) or 0) > 0 else 1, -int(getattr(videos[i], "created", 0) or 0), i),
+    )
+    selected = set(by_time[:half])
+    by_views = sorted(range(n), key=lambda i: (-int(getattr(videos[i], "views", 0) or 0), i))
+    for idx in by_views:
+        if len(selected) >= max_count:
+            break
+        selected.add(idx)
+    return selected
+
+
 def translate_channel_content(
     scan: Any,
     settings: Settings,
     progress_cb: Optional[TranslateProgressCallback] = None,
+    max_translate_titles: int = 0,
 ) -> TranslationStats:
-    """Batch-translate channel name and ALL video titles into Vietnamese in 1 single Gemini call."""
+    """Batch-translate channel name and video titles into Vietnamese in minimal Gemini calls."""
     if not settings.gemini_api_key:
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong file .env.")
 
@@ -212,6 +232,7 @@ def translate_channel_content(
     text_to_id: Dict[str, int] = {}
     total_items = 0
     title_refs: List[Optional[int]] = []
+    allowed_indices = _select_priority_video_indices(scan.videos, max_translate_titles)
 
     def register(raw: str) -> Optional[int]:
         nonlocal total_items
@@ -234,8 +255,8 @@ def translate_channel_content(
         else:
             channel_name_ref = register(scan.channel_name)
 
-    for v in scan.videos:
-        if _is_already_vietnamese(v.title_zh):
+    for idx, v in enumerate(scan.videos):
+        if idx not in allowed_indices or _is_already_vietnamese(v.title_zh):
             v.title_vi = _normalize_line(v.title_zh)
             title_refs.append(None)
         else:

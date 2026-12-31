@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import gzip
 import json
 import re
 import threading
@@ -839,19 +840,21 @@ def _push_scanned_videos_to_cloud(channel_key: str, payload: Dict[str, Any], set
     repo = (settings.github_data_repo or "").strip()
     if not token or not repo:
         return
-    cloud_path = f"scanned_channels/{_safe_channel_file_stem(channel_key)}.json"
+    # Store gzip-compressed JSON so 3,000-5,000 videos take only ~120-200 KB on GitHub Cloud!
+    cloud_path = f"scanned_channels/{_safe_channel_file_stem(channel_key)}.json.gz"
     url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
+    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=6)
+    b64 = base64.b64encode(gz_bytes).decode("ascii")
     for attempt in range(2):
         try:
-            with httpx.Client(headers=_gh_headers(token), timeout=25.0) as c:
+            with httpx.Client(headers=_gh_headers(token), timeout=30.0) as c:
                 sha = None
                 gr = c.get(url)
                 if gr.status_code == 200:
                     sha = gr.json().get("sha")
                 req_body: Dict[str, Any] = {
-                    "message": f"Sync scanned channel {channel_key} ({len(payload.get('videos') or [])} videos)",
+                    "message": f"Sync scanned channel {channel_key} ({len(payload.get('videos') or [])} videos, gz)",
                     "content": b64,
                 }
                 if sha:
@@ -874,10 +877,10 @@ def save_scanned_channel_videos(
     platform: str,
     videos: List[Any],
 ) -> int:
-    """Persist full scanned channel video list to RAM, disk, and private GitHub Cloud for cross-device browsing."""
+    """Persist full scanned channel video list (up to 5,000 videos) to RAM, disk, and gzipped GitHub Cloud."""
     _ensure_mem_loaded(settings)
     compact: List[Dict[str, Any]] = []
-    for idx, v in enumerate(videos[:500]):
+    for idx, v in enumerate(videos[:5000]):
         if isinstance(v, dict):
             vid = str(v.get("video_id") or v.get("bvid") or "").strip()
             t_vi = str(v.get("title_vi") or v.get("title_zh") or vid).strip()
@@ -948,21 +951,32 @@ def load_scanned_channel_videos(settings: Settings, channel_key: str) -> List[Di
     token = (settings.github_data_token or "").strip()
     repo = (settings.github_data_repo or "").strip()
     if token and repo:
-        cloud_path = f"scanned_channels/{_safe_channel_file_stem(channel_key)}.json"
-        url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+        stem = _safe_channel_file_stem(channel_key)
+        # Try compressed .json.gz first, then fallback to legacy uncompressed .json
+        candidates = (
+            (f"scanned_channels/{stem}.json.gz", True),
+            (f"scanned_channels/{stem}.json", False),
+        )
         try:
-            with httpx.Client(headers=_gh_headers(token), timeout=15.0) as c:
-                r = c.get(url)
-                if r.status_code == 200:
+            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
+                for cloud_path, is_gz in candidates:
+                    url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+                    r = c.get(url)
+                    if r.status_code != 200:
+                        continue
                     b64 = r.json().get("content", "")
-                    if b64:
-                        parsed = json.loads(base64.b64decode(b64).decode("utf-8"))
-                        if isinstance(parsed, dict) and isinstance(parsed.get("videos"), list):
-                            vids = [x for x in parsed["videos"] if isinstance(x, dict)]
-                            with _LOCK:
-                                _MEM_SCANNED_VIDEOS[channel_key] = vids
-                                _write_disk_json(lp, parsed)
-                            return list(vids)
+                    if not b64:
+                        continue
+                    raw_bytes = base64.b64decode(b64)
+                    if is_gz:
+                        raw_bytes = gzip.decompress(raw_bytes)
+                    parsed = json.loads(raw_bytes.decode("utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("videos"), list):
+                        vids = [x for x in parsed["videos"] if isinstance(x, dict)]
+                        with _LOCK:
+                            _MEM_SCANNED_VIDEOS[channel_key] = vids
+                            _write_disk_json(lp, parsed)
+                        return list(vids)
         except Exception as exc:
             print(f"[ChannelStore] Error reading scanned videos from Cloud ({channel_key}): {exc}")
     return []

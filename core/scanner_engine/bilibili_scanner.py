@@ -272,6 +272,8 @@ def scan_channel(
         pn = 1
         ps = 30
         total_expected = 0
+        req_max = int(settings.max_videos or 0)
+        hard_limit = min(req_max, 5000) if req_max > 0 else 5000
         backoff_delays = [2.0, 5.0, 10.0, 16.0]
 
         while True:
@@ -369,10 +371,15 @@ def scan_channel(
                 )
 
             if progress_cb:
-                target_total = len(videos) if excluded else (total_expected or len(videos))
-                progress_cb("videos", len(videos), target_total, channel_name or f"UID {mid}")
+                target_total = len(videos) if excluded else min(total_expected or hard_limit, hard_limit)
+                progress_cb("videos", min(len(videos), hard_limit), target_total, channel_name or f"UID {mid}")
 
-            if (excluded and hit_existing) or len(vlist) < ps or (total_expected > 0 and len(videos) >= total_expected):
+            if (
+                (excluded and hit_existing)
+                or len(videos) >= hard_limit
+                or len(vlist) < ps
+                or (total_expected > 0 and len(videos) >= total_expected)
+            ):
                 break
 
             pn += 1
@@ -381,4 +388,4 @@ def scan_channel(
         if not channel_name:
             channel_name = _fetch_channel_name_fallback(mid, client, mixin_key) or f"UID_{mid}"
 
-    return ChannelScanResult(mid=mid, channel_name=channel_name, videos=videos)
+    return ChannelScanResult(mid=mid, channel_name=channel_name, videos=videos[:hard_limit])

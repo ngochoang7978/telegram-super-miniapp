@@ -468,12 +468,21 @@ def _run_scan_job(
         plat_label = plat_labels.get(scan.platform, scan.platform.upper())
 
         api_calls = 0
+        translated_cap = 0
         if do_translate:
-            _update_job(job_id, progress=f"Đang dịch nhanh {len(scan.videos)} tiêu đề ({plat_label})...")
+            if len(scan.videos) > 500:
+                translated_cap = 300
+                _update_job(
+                    job_id,
+                    progress=f"Đang dịch nhanh Top {translated_cap}/{len(scan.videos)} tiêu đề mới nhất & nhiều view ({plat_label})...",
+                )
+            else:
+                _update_job(job_id, progress=f"Đang dịch nhanh {len(scan.videos)} tiêu đề ({plat_label})...")
             stats = translate_channel_content(
                 scan,
                 cfg,
                 progress_cb=lambda i, n: _update_job(job_id, progress=f"Đang dịch tiêu đề lượt {i}/{n}..."),
+                max_translate_titles=translated_cap,
             )
             api_calls = stats.api_calls
         else:
@@ -502,6 +511,7 @@ def _run_scan_job(
                 ch_url_save = f"https://www.tiktok.com/@{ch_id_display.lstrip('@')}"
             elif scan.platform == "facebook" and ch_id_display:
                 ch_url_save = f"https://www.facebook.com/{ch_id_display}/videos"
+        ch_key_saved = ""
         try:
             ch_key_saved = record_scanned_channel(
                 settings=cfg,
@@ -524,7 +534,7 @@ def _run_scan_job(
                 "duration": v.duration,
                 "url": v.url,
             }
-            for v in scan.videos[:250]
+            for v in scan.videos[:500]
         ]
         # Mark job DONE immediately so Mini App renders results without waiting for Telegram upload!
         _update_job(
@@ -534,10 +544,12 @@ def _run_scan_job(
             result={
                 "platform": scan.platform,
                 "platform_label": plat_label,
+                "channel_key": ch_key_saved,
                 "mid": ch_id_display,
                 "channel_name": scan.channel_name,
                 "channel_name_vi": scan.channel_name_vi or scan.channel_name,
                 "total_videos": len(scan.videos),
+                "translated_cap": translated_cap,
                 "folder": "scans",
                 "filename": xlsx_path.name,
                 "download_url": f"/api/files/scans/{urllib.parse.quote(xlsx_path.name)}",
