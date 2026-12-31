@@ -14,6 +14,8 @@
     weekOffset: 0,
     scanPlatform: "auto",
     scannedVideos: [],
+    scanQueue: [],
+    scanBtnState: "idle", // "idle" | "busy" | "done"
     translateQueue: [],
     translateBtnState: "idle", // "idle" | "busy" | "done"
     slotJobs: {}, // slot_id -> {jobId, progress}
@@ -51,6 +53,7 @@
     chev: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M7.4 8.6 12 13.2l4.6-4.6L18 10l-6 6-6-6 1.4-1.4z"/></svg>',
     spark: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>',
     bolt: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M13 2 4 14h6l-1 8 9-12h-6l1-8z"/></svg>',
+    search: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.23 4.24 1.42-1.42-4.24-4.23A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/></svg>',
     doc: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M6 2a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8l-6-6H6zm7 1.5L18.5 9H13V3.5zM8 12h8v1.8H8V12zm0 3.5h8v1.8H8v-1.8z"/></svg>',
     plus: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M11 4h2v7h7v2h-7v7h-2v-7H4v-2h7V4z"/></svg>',
     trash: '<svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M6 7h12l-1 14H7L6 7zm3-3h6l1 2H8l1-2z"/></svg>',
@@ -462,23 +465,221 @@
     });
   }
 
-  document.getElementById("btn-scan-open-kho").addEventListener("click", () => {
-    if (!state.lastScannedChannelKey) return;
+  function applyPastedChannelLink(txt) {
+    const clean = String(txt || "").trim();
+    if (!clean) { toast("Bộ nhớ tạm đang trống."); return; }
+    const el = document.getElementById("channel-input");
+    el.value = clean;
+    if (state.scanBtnState === "done") {
+      state.scanBtnState = "idle";
+      updateScanButton();
+    }
+    haptic("light");
+    toast("Đã dán link kênh!");
+  }
+
+  document.getElementById("btn-scan-paste").addEventListener("click", async () => {
+    if (tg && typeof tg.readTextFromClipboard === "function") {
+      try {
+        tg.readTextFromClipboard((txt) => {
+          if (txt && String(txt).trim()) {
+            applyPastedChannelLink(txt);
+          } else if (navigator.clipboard && navigator.clipboard.readText) {
+            navigator.clipboard.readText().then(applyPastedChannelLink).catch(() => toast("Bộ nhớ tạm đang trống."));
+          } else {
+            toast("Bộ nhớ tạm đang trống.");
+          }
+        });
+        return;
+      } catch (_) {}
+    }
+    try {
+      const txt = await navigator.clipboard.readText();
+      applyPastedChannelLink(txt);
+    } catch (_) {
+      const el = document.getElementById("channel-input");
+      el.focus();
+      toast("Hãy bấm dán vào ô đang chọn.");
+    }
+  });
+
+  document.getElementById("channel-input").addEventListener("input", () => {
+    if (state.scanBtnState === "done") {
+      state.scanBtnState = "idle";
+      updateScanButton();
+    }
+  });
+
+  function updateScanButton() {
+    const btn = document.getElementById("btn-scan");
+    if (!btn) return;
+    const activeCount = state.scanQueue.filter((x) =>
+      x.status === "submitting" || x.status === "queued" || x.status === "running"
+    ).length;
+
+    if (activeCount > 0) {
+      state.scanBtnState = "busy";
+      btn.classList.remove("btn-done-state");
+      btn.innerHTML = `<span class="spinner spinner-white"></span><span>Quét</span>`;
+    } else if (state.scanBtnState === "busy" || state.scanBtnState === "done") {
+      state.scanBtnState = "done";
+      btn.classList.add("btn-done-state");
+      btn.innerHTML = `${ICONS.check}<span>Quét</span>`;
+    } else {
+      btn.classList.remove("btn-done-state");
+      btn.innerHTML = `${ICONS.search}<span>Quét</span>`;
+    }
+  }
+
+  function showScanResultBox(r) {
+    if (!r) return;
+    const resBox = document.getElementById("scan-results-box");
+    resBox.classList.remove("hidden");
+    document.getElementById("scan-platform-badge").textContent = (r.platform_label || r.platform || "KÊNH").toUpperCase();
+    document.getElementById("scan-channel-title").textContent = r.channel_name_vi || r.channel_name || "";
+    const capNote = r.translated_cap ? ` · Đã dịch Top ${r.translated_cap}` : "";
+    document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video${capNote}${r.mid ? ` · ${r.mid}` : ""}`;
+    document.getElementById("scan-xlsx-link").href = r.download_url;
+    state.lastScannedChannelKey = r.channel_key || null;
+    document.getElementById("btn-scan-open-kho").classList.toggle("hidden", !state.lastScannedChannelKey);
+    state.scannedVideos = r.videos || [];
+    document.getElementById("scan-filter").value = "";
+    renderScanList("");
+  }
+
+  function openChannelInKho(channelKey) {
+    if (!channelKey) return;
     state.libMode = "channels";
-    state.openChannelKey = state.lastScannedChannelKey;
+    state.openChannelKey = channelKey;
     document.querySelectorAll("#lib-subtabs .subtab").forEach((x) => x.classList.toggle("active", x.dataset.libtab === "channels"));
     document.getElementById("channels-list").classList.remove("hidden");
     document.getElementById("history-list").classList.add("hidden");
     switchTab("library");
+  }
+
+  document.getElementById("btn-scan-open-kho").addEventListener("click", () => {
+    openChannelInKho(state.lastScannedChannelKey);
   });
 
-  document.getElementById("btn-scan").addEventListener("click", async () => {
-    const ch = document.getElementById("channel-input").value.trim();
-    const maxV = Math.max(0, Math.min(5000, parseInt(document.getElementById("scan-limit").value || "0", 10) || 0));
+  function renderScanQueue() {
+    const wrap = document.getElementById("scan-queue-wrap");
+    const list = document.getElementById("scan-queue-list");
+    const titleEl = document.getElementById("scan-queue-title");
+    if (!state.scanQueue.length) {
+      wrap.classList.add("hidden");
+      updateScanButton();
+      return;
+    }
+
+    wrap.classList.remove("hidden");
+    const activeCount = state.scanQueue.filter((x) =>
+      x.status === "submitting" || x.status === "queued" || x.status === "running"
+    ).length;
+    titleEl.textContent = activeCount > 0
+      ? `Danh sách chờ quét (${activeCount} đang chờ/quét · ${state.scanQueue.length})`
+      : `Danh sách đã quét (${state.scanQueue.length})`;
+
+    list.innerHTML = state.scanQueue.map((item) => {
+      const shortCh = item.channel.length > 68 ? item.channel.slice(0, 68) + "…" : item.channel;
+      if (item.status === "submitting" || item.status === "queued") {
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-muted">ĐANG CHỜ LƯỢT</span>
+              <span class="card-sub">${item.maxVideos > 0 ? `${item.maxVideos} video` : "Toàn bộ"}</span>
+            </div>
+            <div class="item-meta" style="margin:2px 0 0;word-break:break-all;">${esc(shortCh)}</div>
+          </div>`;
+      }
+      if (item.status === "running") {
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-red-soft">ĐANG QUÉT</span>
+              <span class="card-sub">${item.maxVideos > 0 ? `${item.maxVideos} video` : "Toàn bộ"}</span>
+            </div>
+            <div class="item-meta" style="margin:2px 0 0;word-break:break-all;">${esc(shortCh)}</div>
+            <div class="card-sub" style="margin-top:4px;">${esc(item.progress || "Đang lấy danh sách video...")}</div>
+          </div>`;
+      }
+      if (item.status === "done") {
+        const r = item.result || {};
+        return `
+          <div class="item-card">
+            <div class="item-top">
+              <span class="badge badge-ok">${ICONS.check} HOÀN TẤT</span>
+              <span class="badge badge-red">${esc((r.platform_label || r.platform || "KÊNH").toUpperCase())}</span>
+            </div>
+            <div class="item-title" style="margin:4px 0 2px;">${esc(r.channel_name_vi || r.channel_name || shortCh)}</div>
+            <div class="item-meta">${Number(r.total_videos || 0).toLocaleString()} video${r.translated_cap ? ` · Dịch Top ${r.translated_cap}` : ""}</div>
+            <div class="item-actions">
+              <button class="btn btn-primary btn-sm" type="button" data-sq-view="${esc(item.localId)}">${ICONS.doc} Xem</button>
+              ${r.channel_key ? `<button class="btn btn-outline btn-sm" type="button" data-sq-kho="${esc(r.channel_key)}">${ICONS.link} Kho</button>` : ""}
+              ${r.download_url ? `<a class="btn btn-soft-red btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Excel</a>` : ""}
+            </div>
+          </div>`;
+      }
+      return `
+        <div class="item-card">
+          <div class="item-top">
+            <span class="badge badge-err">${ICONS.alert} LỖI</span>
+          </div>
+          <div class="item-meta" style="margin:2px 0 4px;word-break:break-all;">${esc(shortCh)}</div>
+          <div class="card-sub" style="color:var(--red);margin-bottom:8px;">${esc(item.error || "Quét kênh thất bại")}</div>
+          <div class="item-actions">
+            <button class="btn btn-soft-red btn-sm" type="button" data-sq-retry="${esc(item.localId)}">${ICONS.refresh} Thử lại</button>
+          </div>
+        </div>`;
+    }).join("");
+
+    list.querySelectorAll("[data-sq-view]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const it = state.scanQueue.find((x) => x.localId === b.dataset.sqView);
+        if (it && it.result) {
+          showScanResultBox(it.result);
+          document.getElementById("scan-results-box").scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+      });
+    });
+    list.querySelectorAll("[data-sq-kho]").forEach((b) => {
+      b.addEventListener("click", () => openChannelInKho(b.dataset.sqKho));
+    });
+    list.querySelectorAll("[data-sq-retry]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const it = state.scanQueue.find((x) => x.localId === b.dataset.sqRetry);
+        if (it) {
+          state.scanQueue = state.scanQueue.filter((x) => x.localId !== it.localId);
+          startChannelScan(it.channel, it.platform, it.maxVideos, it.doTranslate);
+        }
+      });
+    });
+
+    updateScanButton();
+  }
+
+  document.getElementById("btn-clear-scan-queue").addEventListener("click", () => {
+    state.scanQueue = state.scanQueue.filter((x) =>
+      x.status === "submitting" || x.status === "queued" || x.status === "running"
+    );
+    if (!state.scanQueue.length) state.scanBtnState = "idle";
+    renderScanQueue();
+  });
+
+  async function startChannelScan(chOverride = null, platOverride = null, maxOverride = null, translateOverride = null) {
+    const chInput = document.getElementById("channel-input");
+    const ch = (chOverride !== null ? chOverride : chInput.value).trim();
+    const maxV = maxOverride !== null
+      ? maxOverride
+      : Math.max(0, Math.min(5000, parseInt(document.getElementById("scan-limit").value || "0", 10) || 0));
+    const plat = platOverride !== null ? platOverride : state.scanPlatform;
+    const doTranslate = translateOverride !== null
+      ? translateOverride
+      : document.getElementById("opt-scan-translate").checked;
+
     if (!ch) { toast("Nhập link kênh hoặc @handle / UID."); return; }
 
-    // Confirm estimated Apify credit cost when scanning >200 Douyin videos
-    const isDouyin = state.scanPlatform === "douyin" || /douyin\.com|iesdouyin\.com|^MS4wLjAB/i.test(ch);
+    // Confirm estimated Apify credit cost when scanning >200 Douyin videos (before clearing input)
+    const isDouyin = plat === "douyin" || /douyin\.com|iesdouyin\.com|^MS4wLjAB/i.test(ch);
     if (isDouyin && (maxV === 0 || maxV > 200)) {
       const est = maxV === 0 ? 1000 : maxV;
       const estCost = (est * 0.003).toFixed(2);
@@ -488,49 +689,56 @@
       if (!ok) return;
     }
 
-    const box = document.getElementById("scan-status-box");
-    const resBox = document.getElementById("scan-results-box");
-    const btn = document.getElementById("btn-scan");
+    // Clear input immediately so user can continuously paste and enqueue the next channel!
+    chInput.value = "";
     haptic("medium");
-    btn.disabled = true;
-    resBox.classList.add("hidden");
-    box.classList.remove("hidden");
-    box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang quét kênh...</b></div>`;
+
+    const item = {
+      localId: `sq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      channel: ch,
+      platform: plat,
+      maxVideos: maxV,
+      doTranslate,
+      jobId: null,
+      status: "submitting",
+      progress: "Đang xếp hàng...",
+      result: null,
+      error: null,
+    };
+    state.scanQueue.unshift(item);
+    state.scanBtnState = "busy";
+    renderScanQueue();
 
     try {
-      const doTranslate = document.getElementById("opt-scan-translate").checked;
       const resp = await api("/api/scan", {
         method: "POST",
-        body: JSON.stringify({ channel: ch, platform: state.scanPlatform, max_videos: maxV, translate: doTranslate, send_to_telegram: true }),
+        body: JSON.stringify({ channel: ch, platform: plat, max_videos: maxV, translate: doTranslate, send_to_telegram: true }),
       });
+      item.jobId = resp.job_id;
+      item.status = resp.status === "queued" ? "queued" : "running";
+      renderScanQueue();
+
       pollJob(resp.job_id, (job) => {
-        if (job.status === "running") {
-          box.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><div><b>Đang quét...</b><div class="card-sub">${esc(job.progress)}</div></div></div>`;
-        } else if (job.status === "done") {
-          const r = job.result || {};
-          box.classList.add("hidden");
-          resBox.classList.remove("hidden");
-          document.getElementById("scan-platform-badge").textContent = (r.platform_label || r.platform || "KÊNH").toUpperCase();
-          document.getElementById("scan-channel-title").textContent = r.channel_name_vi || r.channel_name || "";
-          const capNote = r.translated_cap ? ` · Đã dịch Top ${r.translated_cap}` : "";
-          document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video${capNote}${r.mid ? ` · ${r.mid}` : ""}`;
-          document.getElementById("scan-xlsx-link").href = r.download_url;
-          state.lastScannedChannelKey = r.channel_key || null;
-          document.getElementById("btn-scan-open-kho").classList.toggle("hidden", !state.lastScannedChannelKey);
-          state.scannedVideos = r.videos || [];
+        item.status = job.status;
+        item.progress = job.progress || "";
+        if (job.status === "done") {
+          item.result = job.result || {};
           state.channelVideosCache = {};
-          renderScanList("");
-          btn.disabled = false;
+          showScanResultBox(item.result);
+          haptic("medium");
         } else if (job.status === "error") {
-          box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(job.error)}</div>`;
-          btn.disabled = false;
+          item.error = job.error || "Quét kênh thất bại";
         }
+        renderScanQueue();
       });
     } catch (err) {
-      box.innerHTML = `<span class="badge badge-err">${ICONS.alert} LỖI</span><div class="item-meta" style="margin-top:8px;color:var(--red);">${esc(err.message)}</div>`;
-      btn.disabled = false;
+      item.status = "error";
+      item.error = err.message;
+      renderScanQueue();
     }
-  });
+  }
+
+  document.getElementById("btn-scan").addEventListener("click", () => startChannelScan());
 
   document.getElementById("scan-filter").addEventListener("input", (e) => renderScanList(e.target.value));
 
@@ -1419,7 +1627,11 @@
     }
   }
 
-  document.getElementById("history-search").addEventListener("input", () => loadLibraryView());
+  let _libSearchTimer = null;
+  document.getElementById("history-search").addEventListener("input", () => {
+    clearTimeout(_libSearchTimer);
+    _libSearchTimer = setTimeout(() => loadLibraryView(), 180);
+  });
   document.getElementById("history-platform").addEventListener("change", () => loadLibraryView());
 
   loadStatus();

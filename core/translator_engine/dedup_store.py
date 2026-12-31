@@ -1163,6 +1163,7 @@ def get_channel_stats(
     settings: Settings,
     q: str = "",
     platform: str = "",
+    include_videos: bool = True,
 ) -> Dict[str, Any]:
     """Group all downloaded videos by channel + merge saved scanned channels, sorted by downloaded count DESC."""
     _ensure_mem_loaded(settings)
@@ -1184,10 +1185,12 @@ def get_channel_stats(
                 "channel_url": str(info.get("channel_url") or ""),
                 "total_videos_scanned": int(info.get("total_videos_scanned") or 0),
                 "last_updated": str(info.get("updated_at") or ""),
+                "downloaded_count": 0,
+                "_titles_search": [],
                 "videos": [],
             }
 
-        # 2. Aggregate all downloaded/translated videos into their channel bucket
+        # 2. Aggregate all downloaded/translated videos into their channel bucket (0 disk I/O when include_videos=False)
         total_dl = 0
         for cache_key, entry in _MEM_INDEX.items():
             if not isinstance(entry, dict):
@@ -1200,6 +1203,8 @@ def get_channel_stats(
             ch_name = str(entry.get("channel_name") or "").strip()
             ch_url = str(entry.get("channel_url") or "").strip()
             ck = _make_channel_key(p, ch_id, ch_name, ch_url) if (ch_id or ch_name or ch_url) else f"{p}::unknown"
+            upd = str(entry.get("updated_at") or "")
+            t_vi = str(entry.get("title_vi") or entry.get("title") or cache_key)
 
             grp = groups.get(ck)
             if grp is None:
@@ -1207,10 +1212,12 @@ def get_channel_stats(
                     "channel_key": ck,
                     "platform": p,
                     "channel_id": ch_id,
-                    "channel_name": ch_name or (f"Chưa rõ kênh ({p.upper()})"),
+                    "channel_name": ch_name or f"Chưa rõ kênh ({p.upper()})",
                     "channel_url": ch_url,
                     "total_videos_scanned": 0,
-                    "last_updated": str(entry.get("updated_at") or ""),
+                    "last_updated": upd,
+                    "downloaded_count": 0,
+                    "_titles_search": [],
                     "videos": [],
                 }
                 groups[ck] = grp
@@ -1219,46 +1226,42 @@ def get_channel_stats(
                     grp["channel_url"] = ch_url
                 if ch_name and grp["channel_name"].startswith("Chưa rõ"):
                     grp["channel_name"] = ch_name
-                if str(entry.get("updated_at") or "") > grp["last_updated"]:
-                    grp["last_updated"] = str(entry.get("updated_at") or "")
+                if upd > grp["last_updated"]:
+                    grp["last_updated"] = upd
 
-            raw_p = str(entry.get("docx_path") or "")
-            dp = Path(raw_p) if raw_p else None
-            exists = bool(dp and dp.exists())
-            grp["videos"].append({
-                "cache_key": cache_key,
-                "video_id": vid,
-                "title_vi": str(entry.get("title_vi") or entry.get("title") or cache_key),
-                "updated_at": str(entry.get("updated_at") or ""),
-                "has_file": exists,
-                "download_url": f"/api/files/{dp.parent.name}/{dp.name}" if exists and dp else "",
-            })
+            grp["downloaded_count"] += 1
+            if ql:
+                grp["_titles_search"].append(t_vi.lower())
+            if include_videos:
+                raw_p = str(entry.get("docx_path") or "")
+                dp = Path(raw_p) if raw_p else None
+                exists = bool(dp and dp.exists())
+                grp["videos"].append({
+                    "cache_key": cache_key,
+                    "video_id": vid,
+                    "title_vi": t_vi,
+                    "updated_at": upd,
+                    "has_file": exists,
+                    "download_url": f"/api/files/{dp.parent.name}/{dp.name}" if exists and dp else "",
+                })
 
     rows: List[Dict[str, Any]] = []
     for grp in groups.values():
-        grp["videos"].sort(key=lambda x: x["updated_at"], reverse=True)
-        grp["downloaded_count"] = len(grp["videos"])
         if ql:
             name_hit = ql in grp["channel_name"].lower() or ql in grp["channel_id"].lower()
-            vid_hit = any(ql in v["title_vi"].lower() for v in grp["videos"])
+            vid_hit = any(ql in t for t in grp["_titles_search"])
             if not (name_hit or vid_hit):
                 continue
+        grp.pop("_titles_search", None)
+        if include_videos:
+            grp["videos"].sort(key=lambda x: x["updated_at"], reverse=True)
+        else:
+            grp.pop("videos", None)
         rows.append(grp)
 
-    # Sort: channels with most downloaded videos first, then most recently updated (put unknown buckets last)
-    rows.sort(
-        key=lambda g: (
-            1 if g["channel_key"].endswith("::unknown") else 0,
-            -g["downloaded_count"],
-            -g["total_videos_scanned"],
-            g["last_updated"],
-        ),
-        reverse=False,
-    )
-    # Re-sort cleanly with descending last_updated for ties
+    # Single clean deterministic sort: known channels first, most downloaded first, newest updated first
     rows.sort(key=lambda g: g["last_updated"], reverse=True)
-    rows.sort(key=lambda g: g["downloaded_count"], reverse=True)
-    rows.sort(key=lambda g: 1 if g["channel_key"].endswith("::unknown") else 0)
+    rows.sort(key=lambda g: (1 if g["channel_key"].endswith("::unknown") else 0, -g["downloaded_count"], -g["total_videos_scanned"]))
 
     return {
         "total_channels": len(rows),

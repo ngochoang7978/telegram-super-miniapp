@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Lai Đặng - Về nhà lập nghiệp</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png?v=13" />
-  <link rel="apple-touch-icon" href="/static/logo.png?v=13" />
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=14" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=14" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=13" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-logo" src="/static/logo.png?v=13" alt="Logo" />
+      <img class="brand-logo" src="/static/logo.png?v=14" alt="Logo" />
       <div>
         <div class="topbar-title">Lai Đặng - Về nhà lập nghiệp</div>
         <div class="topbar-sub">Xây kênh · Quét kênh · Dịch Video</div>
@@ -115,13 +115,17 @@
           </label>
         </div>
         <div class="scan-presets" id="scan-limit-presets">
-          <button class="kw-filter-btn active" type="button" data-scan-preset="50">50</button>
+          <button class="kw-filter-btn" type="button" data-scan-preset="50">50</button>
           <button class="kw-filter-btn" type="button" data-scan-preset="200">200</button>
           <button class="kw-filter-btn" type="button" data-scan-preset="1000">1000</button>
-          <button class="kw-filter-btn" type="button" data-scan-preset="0">Toàn bộ</button>
+          <button class="kw-filter-btn active" type="button" data-scan-preset="0">Toàn bộ</button>
+          <input id="scan-limit" type="number" min="0" max="5000" value="0" placeholder="0 = Toàn bộ" style="width:86px;padding:4px 8px;font-size:12px;" />
         </div>
-        <div class="input-row-2">
-          <input id="scan-limit" type="number" min="0" max="5000" value="50" placeholder="Số video (0 = Toàn bộ)" />
+        <div class="btn-row">
+          <button id="btn-scan-paste" class="btn btn-outline" type="button">
+            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M16 2H8a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h8a2 2 0 0 0 2-2V4a2 2 0 0 0-2-2zM4 6H3a1 1 0 0 0-1 1v13a2 2 0 0 0 2 2h10a1 1 0 0 0 1-1v-1H5a1 1 0 0 1-1-1V6z"/></svg>
+            <span>Dán</span>
+          </button>
           <button id="btn-scan" class="btn btn-primary" type="button">
             <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M10.5 3a7.5 7.5 0 1 0 4.65 13.38l4.23 4.24 1.42-1.42-4.24-4.23A7.5 7.5 0 0 0 10.5 3zm0 2a5.5 5.5 0 1 1 0 11 5.5 5.5 0 0 1 0-11z"/></svg>
             <span>Quét</span>
@@ -129,7 +133,14 @@
         </div>
       </div>
 
-      <div id="scan-status-box" class="card hidden"></div>
+      <div id="scan-queue-wrap" class="hidden">
+        <div class="queue-header">
+          <span id="scan-queue-title" class="queue-title">Danh sách chờ quét</span>
+          <button id="btn-clear-scan-queue" class="btn btn-outline btn-sm" type="button">Xóa xong</button>
+        </div>
+        <div id="scan-queue-list" class="list-stack"></div>
+      </div>
+
       <div id="scan-results-box" class="hidden">
         <div class="card">
           <div class="scan-header">
@@ -282,6 +293,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>
