@@ -84,7 +84,7 @@ def _gemini_json_call(cfg: Settings, prompt: str) -> Any:
     if not cfg.gemini_api_key:
         raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trên máy chủ.")
     client = genai.Client(api_key=cfg.gemini_api_key)
-    models = [cfg.gemini_model, "gemini-2.5-flash"]
+    models = [cfg.gemini_model, "gemini-3.5-flash", "gemini-3.5-flash-lite"]
     last_err: Exception | None = None
     for model_name in dict.fromkeys(m for m in models if m):
         try:

@@ -15,10 +15,9 @@ from ..config import PROJECT_ROOT, Settings
 
 
 DEFAULT_FALLBACK_MODELS = [
-    "gemini-2.5-flash-lite",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
     "gemini-3.7-flash",
 ]
 

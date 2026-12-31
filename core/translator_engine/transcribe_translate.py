@@ -778,8 +778,12 @@ def process_social_video_content(
         raise RuntimeError("Thiếu GEMINI_API_KEY trong file .env.")
     client = _create_gemini_client(settings.gemini_api_key)
 
-    # Case 2: Still no cues (no Groq key or Groq failed) -> ffmpeg-compressed parallel Gemini Audio fallback
+    # Case 2: Still no cues -> YouTube Native Gemini URL (0 cookies!) or Gemini Audio fallback
     if not cues:
+        if social_data.use_gemini_native_url or (
+            social_data.platform.lower() == "youtube" and (not social_data.audio_path or not Path(social_data.audio_path).exists())
+        ):
+            return _process_youtube_url_directly_with_gemini(client, social_data, settings)
         if not social_data.audio_path or not Path(social_data.audio_path).exists():
             raise RuntimeError("Không có phụ đề lẫn âm thanh để trích xuất nội dung.")
         return _process_social_audio_with_gemini(client, social_data, settings)
@@ -921,6 +925,37 @@ def _guess_audio_mime(path: Path) -> str:
         ".opus": "audio/ogg",
         ".wav": "audio/wav",
     }.get(ext, "audio/mp4")
+
+
+def _process_youtube_url_directly_with_gemini(
+    client: genai.Client,
+    social_data: SocialVideoData,
+    settings: Settings,
+) -> Tuple[str, str, str, str]:
+    """Read & translate public YouTube URL directly via Gemini Native URI (0 cookies, 0 downloads, 0 IP blocks)."""
+    yt_url = f"https://www.youtube.com/watch?v={social_data.video_id}" if social_data.video_id else social_data.url
+    print(f"      -> Gọi Gemini Native YouTube trực tiếp (0 cookies): {yt_url}")
+    prompt = (
+        "Hãy nghe và xem TOÀN BỘ video YouTube đính kèm từ đầu đến cuối, xử lý theo đúng ngôn ngữ người nói:\n"
+        "- Trong ===SUMMARY_VI===, viết ĐÚNG 1 đoạn văn liền mạch 3-5 câu (70-130 từ) tóm tắt sơ lược chủ đề, luận điểm chính và giá trị cốt lõi của video bằng tiếng Việt (không gạch đầu dòng).\n"
+        "- Nếu người nói dùng TIẾNG VIỆT: chép lại ĐẦY ĐỦ 100% NGUYÊN VĂN lời nói tiếng Việt rõ ràng có dấu câu (bỏ qua bước dịch, không thay đổi ý).\n"
+        "- Nếu người nói dùng NGOẠI NGỮ (Anh, Trung, Nhật, Hàn...): dịch ĐẦY ĐỦ 100% NGUYÊN VĂN sang tiếng Việt tự nhiên, sắc sảo, đúng ngữ cảnh.\n"
+        "QUY TẮC TRÌNH BÀY:\n"
+        "- Chia theo mốc thời gian rõ ràng (mỗi ~50-60 giây 1 mục `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`), bên dưới trình bày trọn vẹn 100% mọi câu nói, ví dụ, con số, lập luận. TUYỆT ĐỐI KHÔNG tóm tắt hay bỏ sót phần nào.\n"
+        f"- {_summary_instruction()}\n\n"
+        "ĐỊNH DẠNG BẮT BUỘC:\n"
+        "===TITLE_VI===\n<Tiêu đề tiếng Việt ngắn gọn chuẩn ngữ cảnh (giữ nguyên nếu tiêu đề gốc đã tiếng Việt)>\n"
+        "===SUMMARY_VI===\n<1 đoạn 3-5 câu tóm tắt sơ lược nội dung toàn video>\n"
+        "===MARKDOWN===\n<Toàn văn nội dung đầy đủ từ đầu đến cuối + Tổng kết & Bài học cốt lõi>\n"
+        "===END===\n\n"
+        f"Tiêu đề gốc: {social_data.title} | Kênh: {social_data.author or 'YouTube'}"
+    )
+    yt_part = types.Part.from_uri(file_uri=yt_url, mime_type="video/mp4")
+    raw = _generate_with_fallback(client, settings.gemini_model, [yt_part, prompt])
+    title_vi, summary_vi, markdown, _ = parse_delimited_translation(raw, social_data.title)
+    if not summary_vi:
+        summary_vi = summarize_vietnamese_content(title_vi, markdown, settings, client=client)
+    return title_vi, summary_vi, markdown, "Gemini YouTube Trực Tiếp (0 cookies)"
 
 
 def _process_social_audio_with_gemini(

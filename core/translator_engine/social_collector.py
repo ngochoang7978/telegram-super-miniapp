@@ -46,6 +46,7 @@ class SocialVideoData:
     is_vietnamese: bool = False
     subtitles: List[Dict[str, Any]] = field(default_factory=list)
     audio_path: Optional[str] = None
+    use_gemini_native_url: bool = False
 
 
 def is_vietnamese_text(sample: str) -> bool:
@@ -53,6 +54,24 @@ def is_vietnamese_text(sample: str) -> bool:
     if len(clean) < 20:
         return False
     return (len(VIET_DIACRITICS_RE.findall(clean)) / len(clean)) >= 0.06
+
+
+def _fetch_youtube_oembed(video_id: str) -> Dict[str, str]:
+    """Fetch YouTube title, channel name, and channel URL via public oEmbed (0 cookies, 0 IP blocks, ~0.2s)."""
+    canonical = f"https://www.youtube.com/watch?v={video_id}"
+    try:
+        with httpx.Client(headers={"User-Agent": USER_AGENT}, timeout=10.0) as c:
+            r = c.get("https://www.youtube.com/oembed", params={"url": canonical, "format": "json"})
+            if r.status_code == 200:
+                j = r.json()
+                return {
+                    "title": str(j.get("title") or "").strip(),
+                    "author": str(j.get("author_name") or "").strip(),
+                    "channel_url": str(j.get("author_url") or "").strip(),
+                }
+    except Exception:
+        pass
+    return {}
 
 
 def collect_social_video(
@@ -65,33 +84,57 @@ def collect_social_video(
     work_dir.mkdir(parents=True, exist_ok=True)
     cfg = settings or get_settings()
     pretty = {"youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}.get(platform, platform)
-    data = SocialVideoData(platform=pretty, video_id=video_id, url=url)
+    canonical_url = f"https://www.youtube.com/watch?v={video_id}" if platform == "youtube" else url
+    data = SocialVideoData(platform=pretty, video_id=video_id, url=canonical_url)
 
     cookie_file = str(cfg.youtube_cookies_file) if (platform == "youtube" and cfg.youtube_cookies_file.exists()) else None
 
+    # Fast cookie-free path for YouTube: oEmbed metadata + fast caption attempt first!
+    if platform == "youtube":
+        oe = _fetch_youtube_oembed(video_id)
+        if oe.get("title"):
+            data.title = oe["title"]
+        if oe.get("author"):
+            data.author = oe["author"]
+        if oe.get("channel_url"):
+            data.channel_url = oe["channel_url"]
+            handle_m = re.search(r"youtube\.com/(@[^/?#]+|channel/[^/?#]+)", oe["channel_url"])
+            if handle_m:
+                data.channel_id = handle_m.group(1).replace("channel/", "")
+
+        lan, cues = _fetch_youtube_transcript_fast(video_id)
+        if len(cues) >= 2:
+            if not data.title:
+                data.title = video_id
+            data.subtitle_lang = lan
+            data.subtitles = cues
+            data.is_vietnamese = lan.lower().startswith("vi") or is_vietnamese_text(" ".join(c["text"] for c in cues[:30]))
+            return data
+
     info: Dict[str, Any] = {}
-    try:
-        ydl_opts: Dict[str, Any] = {
-            "quiet": True,
-            "no_warnings": True,
-            "skip_download": True,
-            "noplaylist": True,
-            "http_headers": {"User-Agent": USER_AGENT},
-        }
-        if cookie_file:
-            ydl_opts["cookiefile"] = cookie_file
-        with YoutubeDL(ydl_opts) as ydl:
-            extracted = ydl.extract_info(url, download=False)
-            if isinstance(extracted, dict):
-                info = extracted
-    except Exception as exc:
-        print(f"      -> Cảnh báo metadata yt-dlp ({exc})")
+    if platform != "youtube" or cookie_file:
+        try:
+            ydl_opts: Dict[str, Any] = {
+                "quiet": True,
+                "no_warnings": True,
+                "skip_download": True,
+                "noplaylist": True,
+                "http_headers": {"User-Agent": USER_AGENT},
+            }
+            if cookie_file:
+                ydl_opts["cookiefile"] = cookie_file
+            with YoutubeDL(ydl_opts) as ydl:
+                extracted = ydl.extract_info(canonical_url, download=False)
+                if isinstance(extracted, dict):
+                    info = extracted
+        except Exception as exc:
+            print(f"      -> Cảnh báo metadata yt-dlp ({exc})")
 
     if info:
-        data.title = str(info.get("title") or info.get("fulltitle") or video_id).strip()
-        data.author = str(info.get("uploader") or info.get("channel") or info.get("creator") or "").strip()
-        data.channel_id = str(info.get("channel_id") or info.get("uploader_id") or "").strip()
-        ch_url = str(info.get("channel_url") or info.get("uploader_url") or "").strip()
+        data.title = str(info.get("title") or info.get("fulltitle") or data.title or video_id).strip()
+        data.author = str(info.get("uploader") or info.get("channel") or info.get("creator") or data.author or "").strip()
+        data.channel_id = str(info.get("channel_id") or info.get("uploader_id") or data.channel_id or "").strip()
+        ch_url = str(info.get("channel_url") or info.get("uploader_url") or data.channel_url or "").strip()
         if not ch_url and data.channel_id:
             if platform == "youtube":
                 ch_url = (
@@ -110,16 +153,8 @@ def collect_social_video(
         up = str(info.get("upload_date") or "").strip()
         if len(up) == 8 and up.isdigit():
             data.pubdate_str = f"{up[:4]}-{up[4:6]}-{up[6:8]}"
-    else:
+    elif not data.title:
         data.title = video_id
-
-    if platform == "youtube":
-        lan, cues = _fetch_youtube_transcript_fast(video_id)
-        if len(cues) >= 2:
-            data.subtitle_lang = lan
-            data.subtitles = cues
-            data.is_vietnamese = lan.lower().startswith("vi") or is_vietnamese_text(" ".join(c["text"] for c in cues[:30]))
-            return data
 
     if info:
         lan, cues = _fetch_subtitles_from_ytdlp_info(info)
@@ -128,6 +163,19 @@ def collect_social_video(
             data.subtitles = cues
             data.is_vietnamese = lan.lower().startswith("vi") or is_vietnamese_text(" ".join(c["text"] for c in cues[:30]))
             return data
+
+    # For YouTube on Cloud (no cookies or yt-dlp bot-blocked): use Gemini Native YouTube URL directly (0 cookies, 0 downloads!)
+    if platform == "youtube":
+        if cookie_file:
+            try:
+                audio_file = _download_tiny_audio_only(canonical_url, video_id, work_dir, cookie_file=cookie_file)
+                data.audio_path = str(audio_file)
+                return data
+            except Exception as exc:
+                print(f"      -> Cảnh báo tải audio YouTube với cookie ({exc}) -> chuyển sang Gemini YouTube Trực Tiếp!")
+        print("      -> [YouTube 0-Cookie Mode] Chuyển trực tiếp sang Gemini đọc link YouTube (không cần cookies)!")
+        data.use_gemini_native_url = True
+        return data
 
     audio_file = _download_tiny_audio_only(url, video_id, work_dir, cookie_file=cookie_file)
     data.audio_path = str(audio_file)
