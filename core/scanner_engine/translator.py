@@ -179,6 +179,114 @@ _VI_DIACRITICS_RE = re.compile(
     r"[ăâđêôơưĂÂĐÊÔƠƯáàảãạấầẩẫậắằẳẵặéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ]"
 )
 _CJK_RE = re.compile(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]")
+_HAN_RE = re.compile(r"[\u4e00-\u9fff]")
+_BILINGUAL_SUFFIX_RE = re.compile(r"\(([^()]{2,})\)\s*$")
+
+
+def has_chinese_chars(text: str) -> bool:
+    return bool(_HAN_RE.search(text or ""))
+
+
+def is_bilingual_channel_name(text: str) -> bool:
+    """Return True if a Chinese channel name already has a Vietnamese translation in trailing parentheses."""
+    s = _normalize_line(text)
+    if not s or not has_chinese_chars(s):
+        return False
+    m = _BILINGUAL_SUFFIX_RE.search(s)
+    if not m:
+        return False
+    inside = m.group(1).strip()
+    return bool(inside) and not has_chinese_chars(inside)
+
+
+def format_bilingual_channel_name(orig_name: str, translated_vi: str = "") -> str:
+    """Format Chinese channel name as 'Tên gốc (Dịch nghĩa)', leaving non-Chinese or already-formatted names intact."""
+    orig = _normalize_line(orig_name)
+    if not orig:
+        return ""
+    if not has_chinese_chars(orig):
+        return orig
+    if is_bilingual_channel_name(orig):
+        return orig
+
+    vi = _normalize_line(translated_vi).strip(" \"'“”‘’()（）")
+    if not vi:
+        return orig
+    # If model echoed 'Tên gốc (Nghĩa)', extract just the meaning inside parens
+    if vi.startswith(orig):
+        rem = vi[len(orig):].strip(" -–—:()（）")
+        if rem and not has_chinese_chars(rem):
+            vi = rem
+    m_in = _BILINGUAL_SUFFIX_RE.search(vi)
+    if has_chinese_chars(vi) and m_in and not has_chinese_chars(m_in.group(1)):
+        vi = m_in.group(1).strip()
+    if not vi or vi.lower() == orig.lower() or has_chinese_chars(vi):
+        return orig
+    return f"{orig} ({vi})"
+
+
+def translate_chinese_channel_name(orig_name: str, settings: Settings) -> str:
+    """Translate a single Chinese channel name to 'Tên gốc (Dịch nghĩa)' using Gemini Flash-Lite."""
+    orig = _normalize_line(orig_name)
+    if not orig or not has_chinese_chars(orig) or is_bilingual_channel_name(orig):
+        return orig
+    if not settings.gemini_api_key:
+        return orig
+    try:
+        client = genai.Client(api_key=settings.gemini_api_key)
+        prompt = (
+            "Dịch tên kênh tiếng Trung sau sang tiếng Việt ngắn gọn, tự nhiên "
+            "(chỉ trả về đúng nghĩa tiếng Việt, không lặp lại chữ Trung, không ngoặc đơn, không giải thích):\n"
+            f"{orig}"
+        )
+        raw_out, _, _, _ = _call_gemini(
+            client=client,
+            primary_model=settings.gemini_model,
+            prompt_text=prompt,
+            max_output_tokens=128,
+        )
+        first_line = (raw_out.splitlines()[0] if raw_out else "").strip()
+        return format_bilingual_channel_name(orig, first_line)
+    except Exception as exc:
+        print(f"[ChannelNameTranslator] Warning translating '{orig}': {exc}")
+        return orig
+
+
+def translate_channel_names_batch(names: List[str], settings: Settings) -> Dict[str, str]:
+    """Batch-translate multiple Chinese channel names in 1 Gemini Flash-Lite call -> {orig: 'orig (vi)'}."""
+    unique: List[str] = []
+    seen = set()
+    for raw in names:
+        n = _normalize_line(raw)
+        if not n or n in seen or not has_chinese_chars(n) or is_bilingual_channel_name(n):
+            continue
+        seen.add(n)
+        unique.append(n)
+    if not unique or not settings.gemini_api_key:
+        return {}
+
+    indexed = [(i + 1, nm) for i, nm in enumerate(unique)]
+    body = "\n".join(f"K{idx}|{nm}" for idx, nm in indexed)
+    prompt = (
+        "Dịch danh sách tên kênh tiếng Trung dưới đây sang tiếng Việt ngắn gọn, tự nhiên. "
+        "Bắt buộc giữ nguyên mã K<số>| ở đầu mỗi dòng, chỉ viết nghĩa tiếng Việt sau dấu | "
+        "(không lặp lại chữ Trung, không ngoặc đơn, không giải thích):\n"
+        f"{body}"
+    )
+    client = genai.Client(api_key=settings.gemini_api_key)
+    raw_out, _, _, _ = _call_gemini(
+        client=client,
+        primary_model=settings.gemini_model,
+        prompt_text=prompt,
+        max_output_tokens=4096,
+    )
+    parsed = _parse_keyed_lines(raw_out)
+    result: Dict[str, str] = {}
+    for idx, nm in indexed:
+        vi = parsed.get(idx, "")
+        if vi:
+            result[nm] = format_bilingual_channel_name(nm, vi)
+    return result
 
 
 def _is_already_vietnamese(text: str) -> bool:
@@ -301,9 +409,12 @@ def translate_channel_content(
             translated_map.update(_parse_keyed_lines(raw_out))
 
     if channel_name_ref is not None:
-        scan.channel_name_vi = translated_map.get(channel_name_ref, _normalize_line(scan.channel_name))
+        raw_vi = translated_map.get(channel_name_ref, "")
+        scan.channel_name_vi = format_bilingual_channel_name(scan.channel_name, raw_vi)
     elif not scan.channel_name_vi:
-        scan.channel_name_vi = ""
+        scan.channel_name_vi = _normalize_line(scan.channel_name)
+    elif has_chinese_chars(scan.channel_name) and not has_chinese_chars(scan.channel_name_vi):
+        scan.channel_name_vi = format_bilingual_channel_name(scan.channel_name, scan.channel_name_vi)
 
     for v_idx, video in enumerate(scan.videos):
         tid = title_refs[v_idx]

@@ -11,7 +11,12 @@ from typing import Any, Dict, Optional
 
 from .browser_collector import collect_bilibili_video
 from ..config import Settings, get_settings
-from .dedup_store import find_duplicate_by_raw_text, find_duplicate_video, record_processed_video
+from .dedup_store import (
+    find_duplicate_by_raw_text,
+    find_duplicate_video,
+    record_processed_video,
+    resolve_bilingual_channel_name,
+)
 from .docx_builder import build_complete_video_docx, build_social_video_docx, sanitize_docx_filename
 from .douyin_collector import collect_douyin_video
 from .social_collector import collect_social_video
@@ -92,6 +97,9 @@ def run_pipeline(
                 raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong file .env.")
             print(f"[1/3] [Bilibili] Lấy thông tin, Top bình luận & phụ đề: {routed.resolved_url}")
             video_data = collect_bilibili_video(routed.resolved_url, routed.video_id, work_dir, cfg)
+            video_data.author = resolve_bilingual_channel_name(
+                cfg, "bilibili", video_data.channel_id, video_data.author, video_data.channel_url
+            )
 
             print("[2/3] [Bilibili] Dịch đầy đủ 100% + tóm tắt đầu bài + Top 10 bình luận bằng Gemini...")
             title_vi, summary_vi, translated_md, top_comments = translate_video_with_gemini(video_data, cfg)
@@ -125,6 +133,9 @@ def run_pipeline(
                 raise RuntimeError("Chưa cấu hình GEMINI_API_KEY trong file .env.")
             print(f"[1/3] [Douyin] Tải audio đa luồng tốc độ cao (không mở Chrome, dự phòng fdown.vn): {routed.resolved_url}")
             social_data = collect_douyin_video(routed.raw_input, routed.resolved_url, routed.video_id, work_dir)
+            social_data.author = resolve_bilingual_channel_name(
+                cfg, "douyin", social_data.channel_id, social_data.author, social_data.channel_url
+            )
 
             print("[2/3] [Douyin] Nghe tiếng Trung (Groq Whisper) & dịch đầy đủ 100% + tóm tắt đầu bài...")
             title_vi, summary_vi, content_md, method_label = process_social_video_content(social_data, cfg, clean_vi=False)
@@ -148,6 +159,9 @@ def run_pipeline(
         else:
             print(f"[1/3] [{routed.platform.upper()}] Lấy phụ đề (hoặc audio siêu nhẹ): {routed.resolved_url}")
             social_data = collect_social_video(routed.platform, routed.resolved_url, routed.video_id, work_dir, settings=cfg)
+            social_data.author = resolve_bilingual_channel_name(
+                cfg, routed.platform, social_data.channel_id, social_data.author, social_data.channel_url
+            )
 
             print(f"[2/3] [{routed.platform.upper()}] Xử lý nội dung & tóm tắt sơ lược đầu bài...")
             title_vi, summary_vi, content_md, method_label = process_social_video_content(

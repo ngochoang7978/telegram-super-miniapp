@@ -17,6 +17,12 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
 import httpx
 
 from ..config import Settings
+from ..scanner_engine.translator import (
+    format_bilingual_channel_name,
+    has_chinese_chars,
+    is_bilingual_channel_name,
+    translate_chinese_channel_name,
+)
 from .url_router import URL_RE, RoutedVideoInput
 
 
@@ -633,6 +639,14 @@ def record_processed_video(
         ch_name = ""
     ch_id = (channel_id or "").strip()
     ch_url = (channel_url or "").strip()
+    if ch_name and has_chinese_chars(ch_name):
+        ch_name = resolve_bilingual_channel_name(
+            settings=settings,
+            platform=routed.platform,
+            channel_id=ch_id,
+            channel_name=ch_name,
+            channel_url=ch_url,
+        )
 
     with _LOCK:
         _MEM_INDEX[routed.cache_key] = {
@@ -693,7 +707,8 @@ def _make_channel_key(platform: str, channel_id: str, channel_name: str, channel
     if not ident and channel_url:
         ident = normalize_url_for_dedup(channel_url).lower()
     if not ident and channel_name:
-        ident = re.sub(r"\s+", " ", channel_name.strip().lower())
+        base_nm = re.sub(r"\s*\([^()]{2,}\)\s*$", "", channel_name.strip())
+        ident = re.sub(r"\s+", " ", (base_nm or channel_name).strip().lower())
     return f"{p}::{ident or 'unknown'}"
 
 
@@ -774,6 +789,49 @@ def sync_channels_from_cloud(settings: Settings) -> int:
         return len(_MEM_CHANNELS)
 
 
+def resolve_bilingual_channel_name(
+    settings: Settings,
+    platform: str,
+    channel_id: str,
+    channel_name: str,
+    channel_url: str,
+    translated_hint: str = "",
+) -> str:
+    """Ensure any Chinese channel name is formatted as 'Tên gốc (Dịch nghĩa)', reusing Cloud cache before calling Gemini."""
+    orig = (channel_name or "").strip()
+    if not orig or not has_chinese_chars(orig):
+        return orig
+    if is_bilingual_channel_name(orig):
+        return orig
+
+    # 1. If a translated Vietnamese hint is already available (e.g. from channel scanner), use it with 0 extra tokens!
+    if translated_hint:
+        cand = format_bilingual_channel_name(orig, translated_hint)
+        if is_bilingual_channel_name(cand):
+            return cand
+
+    # 2. Check existing in-memory/Cloud channels registry to reuse cached translation (0ms, 0 tokens!)
+    _ensure_mem_loaded(settings)
+    p = (platform or "other").strip().lower()
+    key = _make_channel_key(p, channel_id, orig, channel_url)
+    with _LOCK:
+        cur = _MEM_CHANNELS.get(key)
+        if isinstance(cur, dict):
+            saved_name = str(cur.get("channel_name") or "").strip()
+            if saved_name and is_bilingual_channel_name(saved_name):
+                return saved_name
+        prefix = f"{orig} ("
+        for info in _MEM_CHANNELS.values():
+            if not isinstance(info, dict):
+                continue
+            saved_name = str(info.get("channel_name") or "").strip()
+            if saved_name.startswith(prefix) and is_bilingual_channel_name(saved_name):
+                return saved_name
+
+    # 3. First time seeing this Chinese channel -> translate once via Gemini Flash-Lite!
+    return translate_chinese_channel_name(orig, settings)
+
+
 def _upsert_channel_record(
     settings: Settings,
     platform: str,
@@ -789,11 +847,18 @@ def _upsert_channel_record(
     ts = now_s or _now_str(settings.timezone_offset_hours)
     with _LOCK:
         cur = _MEM_CHANNELS.get(key) or {}
+        existing_name = str(cur.get("channel_name") or "").strip()
+        incoming_name = (channel_name or "").strip()
+        # Never downgrade an already-saved bilingual 'Tên gốc (Dịch nghĩa)' back to raw Chinese!
+        if existing_name and is_bilingual_channel_name(existing_name) and not is_bilingual_channel_name(incoming_name):
+            final_name = existing_name
+        else:
+            final_name = incoming_name or existing_name or channel_id or "Chưa rõ kênh"
         _MEM_CHANNELS[key] = {
             "channel_key": key,
             "platform": p,
             "channel_id": (channel_id or cur.get("channel_id") or "").strip(),
-            "channel_name": (channel_name or cur.get("channel_name") or channel_id or "Chưa rõ kênh").strip(),
+            "channel_name": final_name,
             "channel_url": (channel_url or cur.get("channel_url") or "").strip(),
             "total_videos_scanned": max(int(total_videos_scanned or 0), int(cur.get("total_videos_scanned") or 0)),
             "updated_at": ts,

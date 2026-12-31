@@ -68,6 +68,7 @@ from core.translator_engine.dedup_store import (
     load_article_content,
     load_cache_index,
     record_scanned_channel,
+    resolve_bilingual_channel_name,
     save_scanned_channel_videos,
     sync_channels_from_cloud,
     sync_dedup_from_cloud,
@@ -491,9 +492,6 @@ def _run_scan_job(
                 if not v.title_vi:
                     v.title_vi = v.title_zh
 
-        _update_job(job_id, progress="Đang xuất file Excel (.xlsx)...")
-        xlsx_path = build_channel_excel(scan, cfg.outputs_dir)
-
         ch_id_display = scan.channel_id or (str(scan.mid) if scan.mid else "")
         ch_url_save = channel_input.strip()
         if not ch_url_save.startswith("http"):
@@ -511,6 +509,19 @@ def _run_scan_job(
                 ch_url_save = f"https://www.tiktok.com/@{ch_id_display.lstrip('@')}"
             elif scan.platform == "facebook" and ch_id_display:
                 ch_url_save = f"https://www.facebook.com/{ch_id_display}/videos"
+
+        # Always format Chinese channel names as 'Tên gốc (Dịch nghĩa)' across scan UI, Excel, Telegram & Kho
+        scan.channel_name_vi = resolve_bilingual_channel_name(
+            settings=cfg,
+            platform=scan.platform,
+            channel_id=ch_id_display,
+            channel_name=scan.channel_name,
+            channel_url=ch_url_save,
+            translated_hint=(scan.channel_name_vi if do_translate else ""),
+        ) or scan.channel_name_vi or scan.channel_name
+
+        _update_job(job_id, progress="Đang xuất file Excel (.xlsx)...")
+        xlsx_path = build_channel_excel(scan, cfg.outputs_dir)
         ch_key_saved = ""
         try:
             ch_key_saved = record_scanned_channel(
