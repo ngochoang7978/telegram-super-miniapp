@@ -1364,7 +1364,6 @@
           ${a.views ? `<span>${Number(a.views).toLocaleString()} view</span>` : ""}
           ${a.url ? `<a href="${esc(a.url)}" target="_blank" style="color:var(--red);font-weight:700;">Link gốc</a>` : ""}
         </div>
-        ${a.summary_vi ? `<div class="reader-summary-box"><b>Tóm tắt nội dung</b>${esc(a.summary_vi)}</div>` : ""}
         <div class="reader-article">${esc(cleanArticle)}</div>`;
       footEl.innerHTML = `
         <button class="btn btn-outline btn-sm" id="btn-reader-copy" type="button">${ICONS.copy} Copy bài</button>

@@ -16,7 +16,7 @@ from docx.shared import Cm, Pt, RGBColor
 
 from .browser_collector import BilibiliVideoData
 from .social_collector import SocialVideoData
-from .transcribe_translate import TranslatedComment
+from .transcribe_translate import TranslatedComment, merge_translation_into_continuous_prose
 
 
 INLINE_TOKEN_RE = re.compile(r"(\*\*[^*]+\*\*|\*[^*]+\*|\[[^\]]+\]\([^)]+\))")
@@ -578,14 +578,9 @@ def build_complete_video_docx(
     display_title = (title_vi or video_data.title or video_data.video_id).strip()
     _configure_editorial_document(doc, footer_title=display_title)
 
-    lines = translated_markdown.splitlines()
-    start_idx = 0
-    for idx, ln in enumerate(lines[:6]):
-        s = ln.strip()
-        if s.startswith("# ") or "Tác giả / Kênh Bilibili:" in s or "Xem video gốc trên Bilibili" in s:
-            start_idx = idx + 1
-    body_lines = lines[start_idx:]
-    seg_count = _count_segments(body_lines)
+    continuous_text = merge_translation_into_continuous_prose(translated_markdown)
+    body_lines = continuous_text.splitlines()
+    seg_count = 0
 
     pub_str = (
         datetime.fromtimestamp(video_data.pubdate).strftime("%Y-%m-%d %H:%M")
@@ -593,7 +588,7 @@ def build_complete_video_docx(
         else "Không rõ"
     )
     dur_str = _fmt_duration(video_data.duration_sec)
-    right_meta = f"THỜI LƯỢNG {dur_str}  ·  BẢN DỊCH ĐẦY ĐỦ" + (f" ({seg_count} ĐOẠN)" if seg_count else "")
+    right_meta = f"THỜI LƯỢNG {dur_str}  ·  BẢN DỊCH LIỀN MẠCH"
 
     deck_parts = [f"Kênh: {video_data.author or 'Không rõ'}", f"Ngày đăng: {pub_str}"]
     if video_data.views > 0:
@@ -620,11 +615,11 @@ def build_complete_video_docx(
         deck_line=" — ".join(deck_parts),
         info_label="THÔNG TIN & CHỈ SỐ VIDEO",
         info_lines=summary_items,
-        summary_vi=summary_vi,
+        summary_vi="",
     )
 
-    # Part 1: Full Translation Body
-    _add_part_heading(doc, "PHẦN 1 · NỘI DUNG CHI TIẾT", "Toàn Văn Bản Dịch Theo Dòng Thời Gian")
+    # Pure Continuous Prose Translation Body
+    _add_part_heading(doc, "NỘI DUNG BẢN DỊCH", "Toàn Văn Bản Dịch Liền Mạch")
     _append_editorial_markdown(doc, body_lines, part_offset=1)
 
     # Final Callout Box: Top 10 Comments (if any)
@@ -655,16 +650,12 @@ def build_social_video_docx(
     display_title = (title_vi or social_data.title or social_data.video_id).strip()
     _configure_editorial_document(doc, footer_title=display_title)
 
-    lines = content_markdown.splitlines()
-    start_idx = 0
-    for idx, ln in enumerate(lines[:4]):
-        if ln.strip().startswith("# "):
-            start_idx = idx + 1
-    body_lines = lines[start_idx:]
-    seg_count = _count_segments(body_lines)
+    continuous_text = merge_translation_into_continuous_prose(content_markdown)
+    body_lines = continuous_text.splitlines()
+    seg_count = 0
 
     dur_str = _fmt_duration(social_data.duration_sec)
-    right_meta = f"THỜI LƯỢNG {dur_str}  ·  BẢN ĐẦY ĐỦ" + (f" ({seg_count} ĐOẠN)" if seg_count else "")
+    right_meta = f"THỜI LƯỢNG {dur_str}  ·  BẢN DỊCH LIỀN MẠCH"
 
     deck_parts = [f"Kênh: {social_data.author or 'Không rõ'}"]
     if social_data.pubdate_str and social_data.pubdate_str != "Không rõ":
@@ -691,10 +682,10 @@ def build_social_video_docx(
         deck_line=" — ".join(deck_parts),
         info_label="THÔNG TIN & CHỈ SỐ VIDEO",
         info_lines=summary_items,
-        summary_vi=summary_vi,
+        summary_vi="",
     )
 
-    _add_part_heading(doc, "PHẦN 1 · NỘI DUNG CHI TIẾT", "Toàn Văn Lời Thoại & Bản Dịch Đầy Đủ")
+    _add_part_heading(doc, "NỘI DUNG BẢN DỊCH", "Toàn Văn Bản Dịch Liền Mạch")
     _append_editorial_markdown(doc, body_lines, part_offset=1)
 
     _add_closing_ornament(doc)
@@ -806,12 +797,13 @@ def _append_editorial_markdown(doc: Any, lines: List[str], part_offset: int = 1)
             i += 1
             continue
 
-        # 6. Normal prose paragraph
+        # 6. Normal prose paragraph (clean continuous editorial indentation)
         p = doc.add_paragraph()
         p.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
+        p.paragraph_format.first_line_indent = Cm(0.32)
         p.paragraph_format.space_before = Pt(0)
-        p.paragraph_format.space_after = Pt(4)
-        p.paragraph_format.line_spacing = 1.15
+        p.paragraph_format.space_after = Pt(4.5)
+        p.paragraph_format.line_spacing = 1.18
         _add_formatted_runs(p, stripped, font_size=11.0)
         i += 1
 

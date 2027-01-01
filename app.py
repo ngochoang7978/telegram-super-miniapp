@@ -81,6 +81,7 @@ from core.translator_engine.dedup_store import (
     sync_dedup_from_cloud,
 )
 from core.translator_engine.pipeline import run_pipeline
+from core.translator_engine.transcribe_translate import merge_translation_into_continuous_prose
 from core.translator_engine.url_router import route_video_input
 
 
@@ -965,8 +966,8 @@ async def api_get_saved_article(
         "author": str(art.get("author") or ""),
         "views": int(art.get("views") or 0),
         "title_vi": str(art.get("title_vi") or art.get("title") or cache_key),
-        "summary_vi": str(art.get("summary_vi") or ""),
-        "content_md": str(art.get("content_md") or ""),
+        "summary_vi": "",
+        "content_md": merge_translation_into_continuous_prose(str(art.get("content_md") or "")),
         "updated_at": str(art.get("updated_at") or ""),
     }
 
