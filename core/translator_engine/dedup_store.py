@@ -67,6 +67,7 @@ _MEM_INDEX: Dict[str, Any] = {}
 _MEM_ALIASES: Dict[str, str] = {}
 _MEM_CHANNELS: Dict[str, Dict[str, Any]] = {}
 _MEM_SCANNED_VIDEOS: Dict[str, List[Dict[str, Any]]] = {}
+_MEM_CHANNEL_REPORTS: Dict[str, Dict[str, Any]] = {}
 _SYNC_IN_FLIGHT = False
 _SYNC_PENDING = False
 _CH_SYNC_IN_FLIGHT = False
@@ -861,6 +862,8 @@ def _upsert_channel_record(
             "channel_name": final_name,
             "channel_url": (channel_url or cur.get("channel_url") or "").strip(),
             "total_videos_scanned": max(int(total_videos_scanned or 0), int(cur.get("total_videos_scanned") or 0)),
+            "has_report": bool(cur.get("has_report")),
+            "report_updated_at": str(cur.get("report_updated_at") or ""),
             "updated_at": ts,
         }
         _write_disk_json(_channels_index_path(settings), _MEM_CHANNELS)
@@ -893,6 +896,124 @@ def _safe_channel_file_stem(channel_key: str) -> str:
 
 def _local_scanned_channel_path(channel_key: str, settings: Settings) -> Path:
     return settings.outputs_dir / "scanned_channels" / f"{_safe_channel_file_stem(channel_key)}.json"
+
+
+def _local_channel_report_path(channel_key: str, settings: Settings) -> Path:
+    return settings.outputs_dir / "channel_reports" / f"{_safe_channel_file_stem(channel_key)}.json"
+
+
+def _push_channel_report_to_cloud(channel_key: str, payload: Dict[str, Any], settings: Settings) -> None:
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if not token or not repo:
+        return
+    cloud_path = f"channel_reports/{_safe_channel_file_stem(channel_key)}.json"
+    raw_bytes = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=cloud_path,
+        raw_bytes=raw_bytes,
+        message=f"Save channel report {channel_key}",
+        timeout=25.0,
+    )
+
+
+def save_channel_report(settings: Settings, channel_key: str, report: Dict[str, Any]) -> None:
+    """Persist Gemini channel strategy report to RAM, disk, and Cloud + flag has_report in channels_registry."""
+    _ensure_mem_loaded(settings)
+    lp = _local_channel_report_path(channel_key, settings)
+    upd = str(report.get("updated_at") or _now_str(settings.timezone_offset_hours))
+    with _LOCK:
+        _MEM_CHANNEL_REPORTS[channel_key] = dict(report)
+        _write_disk_json(lp, report)
+        cur = _MEM_CHANNELS.get(channel_key)
+        if isinstance(cur, dict):
+            cur["has_report"] = True
+            cur["report_updated_at"] = upd
+        else:
+            _MEM_CHANNELS[channel_key] = {
+                "channel_key": channel_key,
+                "platform": str(report.get("platform") or channel_key.split("::", 1)[0]).lower(),
+                "channel_id": "",
+                "channel_name": str(report.get("channel_name") or channel_key),
+                "channel_url": str(report.get("channel_url") or ""),
+                "total_videos_scanned": int(report.get("analyzed_videos_count") or 0),
+                "has_report": True,
+                "report_updated_at": upd,
+                "updated_at": upd,
+            }
+        _write_disk_json(_channels_index_path(settings), _MEM_CHANNELS)
+
+    if is_dedup_cloud_enabled(settings):
+        threading.Thread(
+            target=_push_channel_report_to_cloud,
+            args=(channel_key, dict(report), settings),
+            daemon=True,
+        ).start()
+        _schedule_channels_sync(settings)
+
+
+def load_channel_report(settings: Settings, channel_key: str) -> Optional[Dict[str, Any]]:
+    """Load saved Gemini channel report: RAM (<0.1ms) -> disk (<1ms) -> private GitHub Cloud (~0.3s)."""
+    _ensure_mem_loaded(settings)
+    with _LOCK:
+        if channel_key in _MEM_CHANNEL_REPORTS:
+            return dict(_MEM_CHANNEL_REPORTS[channel_key])
+
+    lp = _local_channel_report_path(channel_key, settings)
+    local_raw = _read_disk_json(lp)
+    if local_raw and local_raw.get("report_md"):
+        with _LOCK:
+            _MEM_CHANNEL_REPORTS[channel_key] = local_raw
+        return dict(local_raw)
+
+    token = (settings.github_data_token or "").strip()
+    repo = (settings.github_data_repo or "").strip()
+    if token and repo:
+        cloud_path = f"channel_reports/{_safe_channel_file_stem(channel_key)}.json"
+        url = f"https://api.github.com/repos/{repo}/contents/{cloud_path}"
+        try:
+            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
+                r = c.get(url)
+                if r.status_code == 200:
+                    b64 = r.json().get("content", "")
+                    if b64:
+                        parsed = json.loads(base64.b64decode(b64).decode("utf-8"))
+                        if isinstance(parsed, dict) and parsed.get("report_md"):
+                            with _LOCK:
+                                _MEM_CHANNEL_REPORTS[channel_key] = parsed
+                                _write_disk_json(lp, parsed)
+                            return dict(parsed)
+        except Exception as exc:
+            print(f"[ChannelStore] Error reading channel report from Cloud ({channel_key}): {exc}")
+    return None
+
+
+def ensure_channel_report_docx(settings: Settings, channel_key: str) -> Path:
+    """Build or rebuild 11pt Times New Roman .docx report from Cloud-saved report in <0.2s."""
+    from ..scanner_engine.channel_analyzer import build_channel_report_docx
+
+    rep = load_channel_report(settings, channel_key)
+    if not rep or not rep.get("report_md"):
+        raise FileNotFoundError("Kênh này chưa có báo cáo phân tích. Hãy bấm 'Phân tích' trước.")
+    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(rep.get("channel_name") or channel_key)).strip("._ ")[:48] or "kenh"
+    out_path = settings.outputs_dir / "channel_reports" / f"BaoCao_{safe_name}.docx"
+    return build_channel_report_docx(rep, out_path)
+
+
+def get_channel_info(settings: Settings, channel_key: str) -> Optional[Dict[str, Any]]:
+    """Return channel metadata from channels_registry or synthesized from downloaded videos."""
+    _ensure_mem_loaded(settings)
+    with _LOCK:
+        cur = _MEM_CHANNELS.get(channel_key)
+        if isinstance(cur, dict):
+            return dict(cur)
+    stats = get_channel_stats(settings, include_videos=False)
+    for ch in stats.get("channels") or []:
+        if ch.get("channel_key") == channel_key:
+            return dict(ch)
+    return None
 
 
 def _push_scanned_videos_to_cloud(channel_key: str, payload: Dict[str, Any], settings: Settings) -> None:
@@ -1150,6 +1271,8 @@ def get_channel_full_videos(
         "platform": platform,
         "channel_name": str(ch_meta.get("channel_name") or ""),
         "channel_url": str(ch_meta.get("channel_url") or ""),
+        "has_report": bool(ch_meta.get("has_report")),
+        "report_updated_at": str(ch_meta.get("report_updated_at") or ""),
         "total_all": total_all,
         "total_translated": total_translated,
         "total_scanned": len(scanned),
@@ -1184,6 +1307,8 @@ def get_channel_stats(
                 "channel_name": str(info.get("channel_name") or "Chưa rõ kênh"),
                 "channel_url": str(info.get("channel_url") or ""),
                 "total_videos_scanned": int(info.get("total_videos_scanned") or 0),
+                "has_report": bool(info.get("has_report")),
+                "report_updated_at": str(info.get("report_updated_at") or ""),
                 "last_updated": str(info.get("updated_at") or ""),
                 "downloaded_count": 0,
                 "_titles_search": [],
@@ -1215,6 +1340,8 @@ def get_channel_stats(
                     "channel_name": ch_name or f"Chưa rõ kênh ({p.upper()})",
                     "channel_url": ch_url,
                     "total_videos_scanned": 0,
+                    "has_report": False,
+                    "report_updated_at": "",
                     "last_updated": upd,
                     "downloaded_count": 0,
                     "_titles_search": [],

@@ -25,6 +25,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from core.config import Settings, get_settings
+from core.scanner_engine.channel_analyzer import analyze_channel_with_gemini
 from core.scanner_engine.excel_builder import build_channel_excel
 from core.scanner_engine.multi_scanner import scan_any_channel
 from core.scanner_engine.translator import translate_channel_content
@@ -59,17 +60,22 @@ from core.tiktok_engine.proposal_store import (
 )
 from core.translator_engine.dedup_store import (
     DuplicateRecord,
+    ensure_channel_report_docx,
     ensure_dedup_docx,
     find_duplicate_by_raw_text,
     find_duplicate_video,
     get_channel_full_videos,
+    get_channel_info,
     get_channel_stats,
     get_dedup_stats,
     is_dedup_cloud_enabled,
     load_article_content,
     load_cache_index,
+    load_channel_report,
+    load_scanned_channel_videos,
     record_scanned_channel,
     resolve_bilingual_channel_name,
+    save_channel_report,
     save_scanned_channel_videos,
     sync_channels_from_cloud,
     sync_dedup_from_cloud,
@@ -364,6 +370,15 @@ class SendFileRequest(BaseModel):
     filename: str
 
 
+class AnalyzeChannelRequest(BaseModel):
+    channel_key: str
+    force_rescan: bool = False
+
+
+class SendChannelReportRequest(BaseModel):
+    channel_key: str
+
+
 class PaceRequest(BaseModel):
     videos_per_day: int
     rebuild_next_week: bool = True
@@ -623,6 +638,128 @@ def _run_scan_job(
                 tg.send_message(chat_id, txt)
 
 
+def _run_analyze_channel_job(
+    job_id: str,
+    channel_key: str,
+    force_rescan: bool = False,
+) -> None:
+    """Analyze a channel with Gemini (auto-scanning entire channel first if only single videos exist) and save Report to Kho Cloud."""
+    cfg = get_settings()
+    try:
+        ch_info = get_channel_info(cfg, channel_key) or {}
+        platform = str(ch_info.get("platform") or channel_key.split("::", 1)[0]).lower()
+        ch_id = str(ch_info.get("channel_id") or "").strip()
+        ch_name = str(ch_info.get("channel_name") or ch_id or channel_key).strip()
+        ch_url = str(ch_info.get("channel_url") or "").strip()
+
+        scanned = load_scanned_channel_videos(cfg, channel_key)
+
+        # If this channel only has single downloaded videos (0 scanned videos) or force_rescan -> scan entire channel first!
+        if not scanned or force_rescan:
+            if not ch_url and ch_id:
+                if platform == "bilibili":
+                    ch_url = f"https://space.bilibili.com/{ch_id}"
+                elif platform == "douyin":
+                    ch_url = f"https://www.douyin.com/user/{ch_id}"
+                elif platform == "youtube":
+                    ch_url = (
+                        f"https://www.youtube.com/{ch_id}"
+                        if ch_id.startswith("@")
+                        else f"https://www.youtube.com/channel/{ch_id}"
+                    )
+                elif platform == "tiktok":
+                    ch_url = f"https://www.tiktok.com/@{ch_id.lstrip('@')}"
+                elif platform == "facebook":
+                    ch_url = f"https://www.facebook.com/{ch_id}/videos"
+
+            if not ch_url:
+                raise RuntimeError("Kênh này chưa có đường dẫn kênh để tự quét. Hãy quét kênh từ tab Quét kênh trước.")
+
+            _update_job(job_id, status="running", progress="Đang quét toàn bộ video của kênh...")
+            scan_cfg = Settings(**{**cfg.__dict__, "max_videos": 0})
+
+            def _prog(phase: str, done: int, total: int, detail: str) -> None:
+                _update_job(job_id, status="running", progress=f"Đang quét {detail}: {done}/{total or '?'} video...")
+
+            scan = scan_any_channel(ch_url, scan_cfg, platform_hint=platform, progress_cb=_prog)
+            if not scan.videos:
+                raise RuntimeError("Không quét được video nào từ kênh này để phân tích.")
+
+            trans_cap = 300 if len(scan.videos) > 500 else 0
+            _update_job(
+                job_id,
+                status="running",
+                progress=(
+                    f"Đang dịch nhanh Top {trans_cap}/{len(scan.videos)} tiêu đề..."
+                    if trans_cap
+                    else f"Đang dịch nhanh {len(scan.videos)} tiêu đề..."
+                ),
+            )
+            try:
+                translate_channel_content(scan, cfg, max_translate_titles=trans_cap)
+            except Exception as tr_exc:
+                print(f"[AnalyzeChannel] Title translation warning (continuing with raw titles): {tr_exc}")
+                for v in scan.videos:
+                    if not v.title_vi:
+                        v.title_vi = v.title_zh
+
+            ch_id_disp = scan.channel_id or (str(scan.mid) if scan.mid else ch_id)
+            ch_name = resolve_bilingual_channel_name(
+                settings=cfg,
+                platform=scan.platform,
+                channel_id=ch_id_disp,
+                channel_name=scan.channel_name or ch_name,
+                channel_url=ch_url,
+                translated_hint=scan.channel_name_vi,
+            ) or scan.channel_name_vi or scan.channel_name or ch_name
+
+            saved_key = record_scanned_channel(
+                settings=cfg,
+                platform=scan.platform,
+                channel_id=ch_id_disp,
+                channel_name=ch_name,
+                channel_url=ch_url,
+                total_videos=len(scan.videos),
+            )
+            save_scanned_channel_videos(cfg, channel_key, scan.platform, scan.videos)
+            if saved_key != channel_key:
+                save_scanned_channel_videos(cfg, saved_key, scan.platform, scan.videos)
+            scanned = load_scanned_channel_videos(cfg, channel_key)
+
+        if not scanned:
+            raise RuntimeError("Không có dữ liệu video để gửi phân tích.")
+
+        _update_job(
+            job_id,
+            status="running",
+            progress=f"Đang gửi {len(scanned)} video sang Gemini phân tích chuyên sâu...",
+        )
+        report = analyze_channel_with_gemini(
+            channel_key=channel_key,
+            channel_name=ch_name,
+            platform=platform,
+            channel_url=ch_url,
+            videos=scanned,
+            settings=cfg,
+        )
+        save_channel_report(cfg, channel_key, report)
+        _update_job(
+            job_id,
+            status="done",
+            progress="Hoàn tất báo cáo phân tích!",
+            result={
+                "channel_key": channel_key,
+                "channel_name": ch_name,
+                "platform": platform,
+                "analyzed_videos_count": len(scanned),
+                "total_videos_scanned": len(scanned),
+                "updated_at": report.get("updated_at", ""),
+            },
+        )
+    except Exception as exc:
+        _update_job(job_id, status="error", progress="Phân tích thất bại", error=str(exc))
+
+
 # ---------------------------------------------------------------------------
 # Routes: Frontend & Health (support both GET and HEAD for UptimeRobot 24/7!)
 # ---------------------------------------------------------------------------
@@ -763,6 +900,49 @@ async def api_channel_videos(
                 parts[-1] = urllib.parse.quote(parts[-1])
                 v["download_url"] = "/".join(parts)
     return data
+
+
+@app.post("/api/channels/analyze")
+async def api_analyze_channel(
+    req: AnalyzeChannelRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    ck = (req.channel_key or "").strip()
+    if not ck:
+        raise HTTPException(status_code=400, detail="Thiếu mã kênh (channel_key).")
+    jid = _create_job("analyze_channel", ck[:80], user_id=user_id, initial_status="running")
+    _EXECUTOR.submit(_run_analyze_channel_job, jid, ck, req.force_rescan)
+    return {"status": "running", "job_id": jid}
+
+
+@app.get("/api/channels/report")
+async def api_get_channel_report(
+    channel_key: str = Query(...),
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    rep = load_channel_report(cfg, channel_key.strip())
+    if not rep or not rep.get("report_md"):
+        raise HTTPException(status_code=404, detail="Kênh này chưa có báo cáo phân tích. Hãy bấm 'Phân tích' trước.")
+    return rep
+
+
+@app.post("/api/channels/report/send")
+async def api_send_channel_report(
+    req: SendChannelReportRequest,
+    user_id: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    cfg = get_settings()
+    if not user_id or not cfg.telegram_bot_token:
+        raise HTTPException(status_code=400, detail="Chỉ gửi được khi mở Mini App bên trong Telegram.")
+    try:
+        dp = ensure_channel_report_docx(cfg, req.channel_key.strip())
+    except FileNotFoundError as err:
+        raise HTTPException(status_code=404, detail=str(err)) from err
+    ok = TelegramAPI(cfg.telegram_bot_token).send_document(user_id, dp)
+    if not ok:
+        raise HTTPException(status_code=502, detail="Không gửi được file báo cáo tới Telegram.")
+    return {"ok": True, "filename": dp.name}
 
 
 @app.get("/api/articles/{cache_key}")

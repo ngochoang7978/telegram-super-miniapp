@@ -29,7 +29,10 @@
     channelFilter: {}, // channelKey -> "all" | "translated"
     channelLimit: {}, // channelKey -> number of visible rows
     channelQuery: {}, // channelKey -> search string inside opened channel
+    channelAnalyzeJobs: {}, // channelKey -> { jobId, progress }
+    channelHasReport: {}, // channelKey -> boolean (instant UI flag)
     lastScannedChannelKey: null,
+    lastScannedMeta: null,
     topicsLoaded: false,
     topicsData: [],
     openTopicCode: null,
@@ -531,6 +534,29 @@
     }
   }
 
+  function updateScanResultAnalyzeBtn() {
+    const btn = document.getElementById("btn-scan-analyze");
+    if (!btn) return;
+    const ck = state.lastScannedChannelKey;
+    if (!ck) { btn.classList.add("hidden"); return; }
+    btn.classList.remove("hidden");
+    const running = state.channelAnalyzeJobs[ck];
+    const hasRep = Boolean(state.channelHasReport[ck]);
+    if (running) {
+      btn.disabled = true;
+      btn.className = "btn btn-soft-red btn-sm";
+      btn.innerHTML = `<span class="spinner"></span><span>Đang phân tích</span>`;
+    } else if (hasRep) {
+      btn.disabled = false;
+      btn.className = "btn btn-primary btn-sm";
+      btn.innerHTML = `${ICONS.doc}<span>Báo cáo</span>`;
+    } else {
+      btn.disabled = false;
+      btn.className = "btn btn-soft-red btn-sm";
+      btn.innerHTML = `${ICONS.spark}<span>Phân tích</span>`;
+    }
+  }
+
   function showScanResultBox(r) {
     if (!r) return;
     const resBox = document.getElementById("scan-results-box");
@@ -541,11 +567,24 @@
     document.getElementById("scan-channel-meta").textContent = `${r.total_videos} video${capNote}${r.mid ? ` · ${r.mid}` : ""}`;
     document.getElementById("scan-xlsx-link").href = r.download_url;
     state.lastScannedChannelKey = r.channel_key || null;
+    state.lastScannedMeta = r;
     document.getElementById("btn-scan-open-kho").classList.toggle("hidden", !state.lastScannedChannelKey);
+    updateScanResultAnalyzeBtn();
     state.scannedVideos = r.videos || [];
     document.getElementById("scan-filter").value = "";
     renderScanList("");
   }
+
+  document.getElementById("btn-scan-analyze").addEventListener("click", () => {
+    const ck = state.lastScannedChannelKey;
+    if (!ck) return;
+    if (state.channelHasReport[ck]) {
+      openChannelReportReader(ck);
+    } else {
+      const m = state.lastScannedMeta || {};
+      startChannelAnalyze(ck, { platform: m.platform || "", totalScanned: m.total_videos || 1, forceRescan: false });
+    }
+  });
 
   function openChannelInKho(channelKey) {
     if (!channelKey) return;
@@ -604,6 +643,19 @@
       }
       if (item.status === "done") {
         const r = item.result || {};
+        const ck = r.channel_key || "";
+        const anJob = ck ? state.channelAnalyzeJobs[ck] : null;
+        const hasRep = ck ? Boolean(state.channelHasReport[ck]) : false;
+        let analyzeBtnHtml = "";
+        if (ck) {
+          if (anJob) {
+            analyzeBtnHtml = `<button class="btn btn-soft-red btn-sm" type="button" disabled><span class="spinner"></span> Phân tích</button>`;
+          } else if (hasRep) {
+            analyzeBtnHtml = `<button class="btn btn-primary btn-sm" type="button" data-sq-report="${esc(ck)}">${ICONS.doc} Báo cáo</button>`;
+          } else {
+            analyzeBtnHtml = `<button class="btn btn-soft-red btn-sm" type="button" data-sq-analyze="${esc(ck)}" data-sq-plat="${esc(r.platform || "")}" data-sq-cnt="${Number(r.total_videos || 0)}">${ICONS.spark} Phân tích</button>`;
+          }
+        }
         return `
           <div class="item-card">
             <div class="item-top">
@@ -612,10 +664,12 @@
             </div>
             <div class="item-title" style="margin:4px 0 2px;">${esc(r.channel_name_vi || r.channel_name || shortCh)}</div>
             <div class="item-meta">${Number(r.total_videos || 0).toLocaleString()} video${r.translated_cap ? ` · Dịch Top ${r.translated_cap}` : ""}</div>
+            ${anJob ? `<div class="card-sub" style="color:var(--red);margin-bottom:6px;">${esc(anJob.progress || "Đang phân tích bằng Gemini...")}</div>` : ""}
             <div class="item-actions">
-              <button class="btn btn-primary btn-sm" type="button" data-sq-view="${esc(item.localId)}">${ICONS.doc} Xem</button>
-              ${r.channel_key ? `<button class="btn btn-outline btn-sm" type="button" data-sq-kho="${esc(r.channel_key)}">${ICONS.link} Kho</button>` : ""}
-              ${r.download_url ? `<a class="btn btn-soft-red btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Excel</a>` : ""}
+              ${analyzeBtnHtml}
+              <button class="btn btn-outline btn-sm" type="button" data-sq-view="${esc(item.localId)}">${ICONS.doc} Xem</button>
+              ${ck ? `<button class="btn btn-outline btn-sm" type="button" data-sq-kho="${esc(ck)}">${ICONS.link} Kho</button>` : ""}
+              ${r.download_url ? `<a class="btn btn-outline btn-sm" href="${r.download_url}" target="_blank">${ICONS.download} Excel</a>` : ""}
             </div>
           </div>`;
       }
@@ -643,6 +697,16 @@
     });
     list.querySelectorAll("[data-sq-kho]").forEach((b) => {
       b.addEventListener("click", () => openChannelInKho(b.dataset.sqKho));
+    });
+    list.querySelectorAll("[data-sq-analyze]").forEach((b) => {
+      b.addEventListener("click", () => startChannelAnalyze(b.dataset.sqAnalyze, {
+        platform: b.dataset.sqPlat || "",
+        totalScanned: Number(b.dataset.sqCnt || 0),
+        forceRescan: false,
+      }));
+    });
+    list.querySelectorAll("[data-sq-report]").forEach((b) => {
+      b.addEventListener("click", () => openChannelReportReader(b.dataset.sqReport));
     });
     list.querySelectorAll("[data-sq-retry]").forEach((b) => {
       b.addEventListener("click", () => {
@@ -1323,6 +1387,167 @@
     }
   }
 
+  function renderMarkdownToHtml(md) {
+    const lines = String(md || "").split(/\r?\n/);
+    let htmlOut = "";
+    let inUl = false;
+    const inlineFmt = (s) => esc(s).replace(/\*\*(.+?)\*\*/g, "<b>$1</b>");
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line === "---") {
+        if (inUl) { htmlOut += "</ul>"; inUl = false; }
+        continue;
+      }
+      if (line.startsWith("## ") || line.startsWith("# ")) {
+        if (inUl) { htmlOut += "</ul>"; inUl = false; }
+        htmlOut += `<h2>${inlineFmt(line.replace(/^#+\s*/, ""))}</h2>`;
+      } else if (line.startsWith("### ")) {
+        if (inUl) { htmlOut += "</ul>"; inUl = false; }
+        htmlOut += `<h3>${inlineFmt(line.replace(/^#+\s*/, ""))}</h3>`;
+      } else if (line.startsWith("- ") || line.startsWith("* ")) {
+        if (!inUl) { htmlOut += "<ul>"; inUl = true; }
+        htmlOut += `<li>${inlineFmt(line.slice(2).trim())}</li>`;
+      } else {
+        if (inUl) { htmlOut += "</ul>"; inUl = false; }
+        htmlOut += `<p>${inlineFmt(line)}</p>`;
+      }
+    }
+    if (inUl) htmlOut += "</ul>";
+    return htmlOut;
+  }
+
+  async function startChannelAnalyze(channelKey, opts = {}) {
+    if (!channelKey) return;
+    if (state.channelAnalyzeJobs[channelKey]) {
+      toast("Kênh này đang được phân tích...");
+      return;
+    }
+    const plat = String(opts.platform || "").toLowerCase();
+    const totalScanned = Number(opts.totalScanned || 0);
+    const forceRescan = Boolean(opts.forceRescan);
+
+    // Protect Apify credit if an unscanned Douyin single-video channel triggers full channel scan
+    if (plat === "douyin" && (!totalScanned || forceRescan)) {
+      const ok = await confirmDialog(
+        "Kênh Douyin này chưa được quét toàn bộ. Phân tích sẽ tự quét kênh qua Apify (~$3 cho tối đa 1000 video trong gói $5 free/tháng) rồi gửi Gemini lập báo cáo.\n\nBạn có muốn tiếp tục không?"
+      );
+      if (!ok) return;
+    }
+
+    haptic("medium");
+    state.channelAnalyzeJobs[channelKey] = {
+      jobId: null,
+      progress: totalScanned > 0 && !forceRescan ? "Đang gửi dữ liệu kênh sang Gemini..." : "Đang quét toàn bộ kênh & gửi Gemini...",
+    };
+    renderScanQueue();
+    updateScanResultAnalyzeBtn();
+    renderChannels();
+
+    try {
+      const resp = await api("/api/channels/analyze", {
+        method: "POST",
+        body: JSON.stringify({ channel_key: channelKey, force_rescan: forceRescan }),
+      });
+      state.channelAnalyzeJobs[channelKey].jobId = resp.job_id;
+      pollJob(resp.job_id, (job) => {
+        if (job.status === "queued" || job.status === "running") {
+          state.channelAnalyzeJobs[channelKey] = { jobId: resp.job_id, progress: job.progress || "Đang phân tích..." };
+          renderScanQueue();
+          updateScanResultAnalyzeBtn();
+          renderChannels();
+        } else if (job.status === "done") {
+          const r = job.result || {};
+          delete state.channelAnalyzeJobs[channelKey];
+          state.channelHasReport[channelKey] = true;
+          delete state.channelVideosCache[channelKey];
+          const cachedCh = state.channelsCache.find((x) => x.channel_key === channelKey);
+          if (cachedCh) {
+            cachedCh.has_report = true;
+            if (r.total_videos_scanned) cachedCh.total_videos_scanned = Math.max(cachedCh.total_videos_scanned || 0, r.total_videos_scanned);
+            if (r.channel_name) cachedCh.channel_name = r.channel_name;
+          }
+          haptic("medium");
+          toast("Đã hoàn tất Báo cáo phân tích kênh!");
+          renderScanQueue();
+          updateScanResultAnalyzeBtn();
+          renderChannels();
+        } else {
+          delete state.channelAnalyzeJobs[channelKey];
+          toast(`Lỗi phân tích: ${job.error || "Thất bại"}`);
+          renderScanQueue();
+          updateScanResultAnalyzeBtn();
+          renderChannels();
+        }
+      });
+    } catch (err) {
+      delete state.channelAnalyzeJobs[channelKey];
+      toast(`Lỗi: ${err.message}`);
+      renderScanQueue();
+      updateScanResultAnalyzeBtn();
+      renderChannels();
+    }
+  }
+
+  async function sendChannelReportDocx(channelKey, btnEl = null) {
+    if (btnEl) btnEl.disabled = true;
+    try {
+      await api("/api/channels/report/send", { method: "POST", body: JSON.stringify({ channel_key: channelKey }) });
+      haptic("medium");
+      toast("Đã gửi file báo cáo .docx vào Telegram!");
+    } catch (err) {
+      toast(`Lỗi: ${err.message}`);
+    } finally {
+      if (btnEl) btnEl.disabled = false;
+    }
+  }
+
+  async function openChannelReportReader(channelKey) {
+    const modal = document.getElementById("reader-modal");
+    const titleEl = document.getElementById("reader-title");
+    const bodyEl = document.getElementById("reader-body");
+    const footEl = document.getElementById("reader-foot");
+    modal.classList.remove("hidden");
+    titleEl.textContent = "Đang tải báo cáo...";
+    bodyEl.innerHTML = `<div style="display:flex;align-items:center;gap:10px;"><span class="spinner"></span><b>Đang mở báo cáo phân tích kênh...</b></div>`;
+    footEl.innerHTML = "";
+    try {
+      const rep = await api(`/api/channels/report?channel_key=${encodeURIComponent(channelKey)}`);
+      const m = rep.metrics || {};
+      titleEl.textContent = `Báo cáo: ${rep.channel_name || channelKey}`;
+      bodyEl.innerHTML = `
+        <div class="item-meta" style="margin-top:0;">
+          <span class="badge badge-red-soft">${esc((rep.platform || "").toUpperCase())}</span>
+          <span>${Number(rep.analyzed_videos_count || 0).toLocaleString()} video</span>
+          ${rep.updated_at ? `<span>${esc(rep.updated_at)}</span>` : ""}
+          ${rep.channel_url ? `<a href="${esc(rep.channel_url)}" target="_blank" style="color:var(--red);font-weight:700;">Mở kênh</a>` : ""}
+        </div>
+        <div class="report-kpi-grid">
+          <div class="report-kpi"><div class="report-kpi-val">${Number(m.total_videos || 0).toLocaleString()}</div><div class="report-kpi-lbl">Tổng video quét</div></div>
+          <div class="report-kpi"><div class="report-kpi-val">${formatViews(m.avg_views || 0)}</div><div class="report-kpi-lbl">View trung bình</div></div>
+          <div class="report-kpi"><div class="report-kpi-val">${formatViews(m.max_views || 0)}</div><div class="report-kpi-lbl">View cao nhất</div></div>
+          <div class="report-kpi"><div class="report-kpi-val">${esc(String(m.viral_rate_pct || 0))}%</div><div class="report-kpi-lbl">Tỷ lệ Viral (${m.viral_count || 0})</div></div>
+        </div>
+        <div class="report-md">${renderMarkdownToHtml(rep.report_md || "")}</div>`;
+      footEl.innerHTML = `
+        <button class="btn btn-outline btn-sm" id="btn-rep-copy" type="button">${ICONS.copy} Copy</button>
+        <button class="btn btn-primary btn-sm" id="btn-rep-send" type="button">${ICONS.send} Gửi .docx</button>
+        <button class="btn btn-soft-red btn-sm" id="btn-rep-rerun" type="button">${ICONS.refresh} Phân tích lại</button>`;
+      document.getElementById("btn-rep-copy").onclick = () => copyText(`${rep.channel_name}\n\n${rep.report_md || ""}`, "Đã copy báo cáo!");
+      const sendB = document.getElementById("btn-rep-send");
+      sendB.onclick = () => sendChannelReportDocx(channelKey, sendB);
+      document.getElementById("btn-rep-rerun").onclick = () => {
+        closeReaderModal();
+        startChannelAnalyze(channelKey, {
+          platform: rep.platform || "",
+          totalScanned: Number(rep.analyzed_videos_count || 1),
+          forceRescan: false,
+        });
+      };
+    } catch (err) {
+      bodyEl.innerHTML = `<div style="color:var(--red);">${esc(err.message)}</div>`;
+    }
+  }
+
   async function loadChannels() {
     const q = document.getElementById("history-search").value.trim();
     const plat = document.getElementById("history-platform").value;
@@ -1330,6 +1555,9 @@
     try {
       const data = await api(`/api/channels?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(plat)}`);
       state.channelsCache = data.channels || [];
+      state.channelsCache.forEach((c) => {
+        if (c.has_report) state.channelHasReport[c.channel_key] = true;
+      });
       renderChannels();
       if (state.openChannelKey && !state.channelVideosCache[state.openChannelKey] && !state.channelLoading[state.openChannelKey]) {
         fetchChannelVideos(state.openChannelKey);
@@ -1476,15 +1704,20 @@
       const key = ch.channel_key;
       const isOpen = state.openChannelKey === key;
       const canScan = ch.channel_url && ["bilibili", "douyin", "youtube", "tiktok", "facebook"].includes(ch.platform);
+      const hasRep = Boolean(ch.has_report || state.channelHasReport[key]);
+      const anJob = state.channelAnalyzeJobs[key];
 
       let bodyHtml = "";
       if (isOpen) {
-        const actionBar = ch.channel_url ? `
+        const actionBar = `
           <div class="item-actions" style="margin-bottom:9px;">
-            <button class="btn btn-outline btn-sm" type="button" data-ch-copy="${esc(ch.channel_url)}">${ICONS.copy} Copy link</button>
-            <a class="btn btn-soft-red btn-sm" href="${esc(ch.channel_url)}" target="_blank">${ICONS.link} Mở kênh</a>
-            ${canScan ? `<button class="btn btn-primary btn-sm" type="button" data-ch-scan-url="${esc(ch.channel_url)}" data-ch-scan-plat="${esc(ch.platform)}">${ICONS.refresh} Quét lại</button>` : ""}
-          </div>` : "";
+            ${hasRep ? `<button class="btn btn-primary btn-sm" type="button" data-ch-report="${esc(key)}">${ICONS.doc} Báo cáo</button>` : ""}
+            ${(canScan || ch.total_videos_scanned > 0) ? `<button class="btn ${hasRep ? "btn-outline" : "btn-primary"} btn-sm" type="button" data-ch-analyze="${esc(key)}" data-ch-plat="${esc(ch.platform)}" data-ch-scanned="${Number(ch.total_videos_scanned || 0)}" ${anJob ? "disabled" : ""}>${anJob ? `<span class="spinner"></span> Đang phân tích` : `${ICONS.spark} Phân tích`}</button>` : ""}
+            ${ch.channel_url ? `<button class="btn btn-outline btn-sm" type="button" data-ch-copy="${esc(ch.channel_url)}">${ICONS.copy} Copy</button>` : ""}
+            ${ch.channel_url ? `<a class="btn btn-soft-red btn-sm" href="${esc(ch.channel_url)}" target="_blank">${ICONS.link} Mở</a>` : ""}
+            ${canScan ? `<button class="btn btn-outline btn-sm" type="button" data-ch-scan-url="${esc(ch.channel_url)}" data-ch-scan-plat="${esc(ch.platform)}">${ICONS.refresh} Quét lại</button>` : ""}
+          </div>
+          ${anJob ? `<div class="ch-analyze-progress"><span class="spinner"></span><span>${esc(anJob.progress || "Đang phân tích kênh bằng Gemini...")}</span></div>` : ""}`;
 
         let contentHtml = "";
         if (state.channelLoading[key]) {
@@ -1519,6 +1752,7 @@
               <div class="topic-head-title">${esc(ch.channel_name)}</div>
               <div class="topic-head-badges">
                 <span class="badge badge-red-soft">${esc(ch.platform.toUpperCase())}</span>
+                ${hasRep ? `<span class="badge badge-ok">${ICONS.doc} Báo cáo</span>` : ""}
                 ${ch.total_videos_scanned ? `<span class="badge badge-muted">${ch.total_videos_scanned} video đã quét</span>` : ""}
                 ${ch.downloaded_count ? `<span class="badge badge-ok">${ch.downloaded_count} đã dịch</span>` : (!ch.total_videos_scanned ? `<span class="badge badge-muted">0 video</span>` : "")}
               </div>
@@ -1563,6 +1797,16 @@
 
     list.querySelectorAll("[data-ch-copy]").forEach((b) => {
       b.addEventListener("click", () => copyText(b.dataset.chCopy, "Đã copy link kênh!"));
+    });
+    list.querySelectorAll("[data-ch-analyze]").forEach((b) => {
+      b.addEventListener("click", () => startChannelAnalyze(b.dataset.chAnalyze, {
+        platform: b.dataset.chPlat || "",
+        totalScanned: Number(b.dataset.chScanned || 0),
+        forceRescan: false,
+      }));
+    });
+    list.querySelectorAll("[data-ch-report]").forEach((b) => {
+      b.addEventListener("click", () => openChannelReportReader(b.dataset.chReport));
     });
     list.querySelectorAll("[data-ch-scan-url]").forEach((b) => {
       b.addEventListener("click", () => {

@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Lai Đặng - Về nhà lập nghiệp</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png?v=14" />
-  <link rel="apple-touch-icon" href="/static/logo.png?v=14" />
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=15" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=15" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=15" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-logo" src="/static/logo.png?v=14" alt="Logo" />
+      <img class="brand-logo" src="/static/logo.png?v=15" alt="Logo" />
       <div>
         <div class="topbar-title">Lai Đặng - Về nhà lập nghiệp</div>
         <div class="topbar-sub">Xây kênh · Quét kênh · Dịch Video</div>
@@ -151,7 +151,8 @@
               </div>
               <div id="scan-channel-meta" class="card-sub"></div>
             </div>
-            <div style="display:flex;gap:6px;flex-shrink:0;">
+            <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;justify-content:flex-end;">
+              <button id="btn-scan-analyze" class="btn btn-soft-red btn-sm hidden" type="button">Phân tích</button>
               <button id="btn-scan-open-kho" class="btn btn-outline btn-sm hidden" type="button">Kho</button>
               <a id="scan-xlsx-link" class="btn btn-primary btn-sm" target="_blank">
                 <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 3a1 1 0 0 1 1 1v9.59l2.3-2.3 1.4 1.42-4.7 4.7-4.7-4.7 1.4-1.42 2.3 2.3V4a1 1 0 0 1 1-1zM4 19h16v2H4v-2z"/></svg>
@@ -293,6 +294,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=14"></script>
+  <script src="/static/app.js?v=15"></script>
 </body>
 </html>
