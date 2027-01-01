@@ -20,6 +20,7 @@
     translateBtnState: "idle", // "idle" | "busy" | "done"
     slotJobs: {}, // slot_id -> {jobId, progress}
     libMode: "channels", // "channels" | "videos"
+    channelsTabFilter: "all", // "all" | "scanned" | "reported"
     openChannelKey: null,
     channelsCache: [],
     channelVideosCache: {}, // channelKey -> full videos payload
@@ -1302,8 +1303,20 @@
       document.querySelectorAll("#lib-subtabs .subtab").forEach((x) => x.classList.toggle("active", x === b));
       const isCh = state.libMode === "channels";
       document.getElementById("channels-list").classList.toggle("hidden", !isCh);
+      document.getElementById("channels-filter-bar").classList.toggle("hidden", !isCh);
       document.getElementById("history-list").classList.toggle("hidden", isCh);
       loadLibraryView();
+    });
+  });
+
+  document.querySelectorAll("#channels-filter-bar [data-ch-tab-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      haptic("light");
+      state.channelsTabFilter = btn.dataset.chTabFilter || "all";
+      document.querySelectorAll("#channels-filter-bar [data-ch-tab-filter]").forEach((x) => {
+        x.classList.toggle("active", x === btn);
+      });
+      renderChannels();
     });
   });
 
@@ -1569,13 +1582,19 @@
 
   function buildChannelVideosInnerHtml(key) {
     const payload = state.channelVideosCache[key];
+    const chMeta = state.channelsCache.find((x) => x.channel_key === key) || {};
     const allVids = payload ? (payload.videos || []) : [];
     const totalAll = payload ? (payload.total_all || allVids.length) : 0;
     const totalTrans = payload ? (payload.total_translated || 0) : 0;
+    const totalScannedActual = payload ? Number(payload.total_scanned || 0) : 0;
     const sortMode = state.channelSort[key] || "time";
     const filterMode = state.channelFilter[key] || "all";
     const limit = state.channelLimit[key] || 60;
     const q = (state.channelQuery[key] || "").trim().toLowerCase();
+
+    const legacyNotice = (totalScannedActual === 0 && Number(chMeta.total_videos_scanned || 0) > 0)
+      ? `<div class="ch-analyze-progress" style="background:#FFFBEB;border-color:#FDE68A;color:#92400E;">Kênh này được quét trước bản lưu Kho Cloud (${chMeta.total_videos_scanned} video). Hãy bấm <b>Quét lại</b> ở trên để nạp đầy đủ danh sách video vào Kho!</div>`
+      : "";
 
     let listVids = filterMode === "translated" ? allVids.filter((v) => v.is_translated) : allVids.slice();
     if (q) {
@@ -1621,8 +1640,10 @@
           <div class="ch-vid-meta">
             ${v.is_translated ? `<span class="kw-tag kw-tag-src">✓ Đã dịch</span>` : ""}
             ${v.views > 0 ? `<span class="ch-meta-item">${ICONS.eye} ${formatViews(v.views)}</span>` : ""}
+            ${v.comments > 0 ? `<span class="ch-meta-item">${ICONS.chat} ${formatViews(v.comments)}</span>` : ""}
             ${v.duration ? `<span class="ch-meta-item">${ICONS.clock} ${esc(v.duration)}</span>` : ""}
             ${v.date_str ? `<span class="ch-meta-item">${esc(v.date_str)}</span>` : ""}
+            ${v.video_id ? `<code style="font-size:10.5px;">${esc(v.video_id)}</code>` : ""}
           </div>
         </div>
         <div class="kw-btns">
@@ -1640,7 +1661,7 @@
       ? `<button class="btn btn-outline btn-sm ch-more-btn" type="button" data-ch-more="${esc(key)}">Xem thêm (${remaining} video còn lại)</button>`
       : "";
 
-    return `${controlsHtml}<div class="kw-table">${vidRows}</div>${moreBtn}`;
+    return `${legacyNotice}${controlsHtml}<div class="kw-table">${vidRows}</div>${moreBtn}`;
   }
 
   function bindChannelVideosEvents(rootEl) {
@@ -1695,12 +1716,29 @@
 
   function renderChannels() {
     const list = document.getElementById("channels-list");
-    if (!state.channelsCache.length) {
-      list.innerHTML = `<div class="card">Chưa có kênh nào được lưu.</div>`;
+    const allCh = state.channelsCache || [];
+    const scannedCount = allCh.filter((c) => Boolean(c.has_scanned_list)).length;
+    const reportedCount = allCh.filter((c) => Boolean(c.has_report || state.channelHasReport[c.channel_key])).length;
+
+    const btnAll = document.querySelector('#channels-filter-bar [data-ch-tab-filter="all"]');
+    const btnSc = document.querySelector('#channels-filter-bar [data-ch-tab-filter="scanned"]');
+    const btnRep = document.querySelector('#channels-filter-bar [data-ch-tab-filter="reported"]');
+    if (btnAll) btnAll.textContent = `Tất cả (${allCh.length})`;
+    if (btnSc) btnSc.textContent = `Đã quét kênh (${scannedCount})`;
+    if (btnRep) btnRep.textContent = `Có báo cáo (${reportedCount})`;
+
+    const visibleChannels = allCh.filter((c) => {
+      if (state.channelsTabFilter === "scanned") return Boolean(c.has_scanned_list);
+      if (state.channelsTabFilter === "reported") return Boolean(c.has_report || state.channelHasReport[c.channel_key]);
+      return true;
+    });
+
+    if (!visibleChannels.length) {
+      list.innerHTML = `<div class="card">${state.channelsTabFilter === "scanned" ? "Chưa có kênh nào được lưu danh sách video. Hãy quét kênh từ tab Quét kênh hoặc bấm Quét lại." : (state.channelsTabFilter === "reported" ? "Chưa có kênh nào có Báo cáo phân tích." : "Chưa có kênh nào được lưu.")}</div>`;
       return;
     }
 
-    list.innerHTML = state.channelsCache.map((ch) => {
+    list.innerHTML = visibleChannels.map((ch) => {
       const key = ch.channel_key;
       const isOpen = state.openChannelKey === key;
       const canScan = ch.channel_url && ["bilibili", "douyin", "youtube", "tiktok", "facebook"].includes(ch.platform);
@@ -1753,7 +1791,7 @@
               <div class="topic-head-badges">
                 <span class="badge badge-red-soft">${esc(ch.platform.toUpperCase())}</span>
                 ${hasRep ? `<span class="badge badge-ok">${ICONS.doc} Báo cáo</span>` : ""}
-                ${ch.total_videos_scanned ? `<span class="badge badge-muted">${ch.total_videos_scanned} video đã quét</span>` : ""}
+                ${ch.has_scanned_list ? `<span class="badge" style="background:#EEF4FF;color:#1D4ED8;">✓ ${ch.total_videos_scanned} video trong Kho</span>` : (ch.total_videos_scanned ? `<span class="badge badge-warn">Cần quét lại (${ch.total_videos_scanned})</span>` : "")}
                 ${ch.downloaded_count ? `<span class="badge badge-ok">${ch.downloaded_count} đã dịch</span>` : (!ch.total_videos_scanned ? `<span class="badge badge-muted">0 video</span>` : "")}
               </div>
             </div>

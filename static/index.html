@@ -4,15 +4,15 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Lai Đặng - Về nhà lập nghiệp</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png?v=15" />
-  <link rel="apple-touch-icon" href="/static/logo.png?v=15" />
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=16" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=16" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-logo" src="/static/logo.png?v=15" alt="Logo" />
+      <img class="brand-logo" src="/static/logo.png?v=16" alt="Logo" />
       <div>
         <div class="topbar-title">Lai Đặng - Về nhà lập nghiệp</div>
         <div class="topbar-sub">Xây kênh · Quét kênh · Dịch Video</div>
@@ -248,6 +248,11 @@
             <option value="facebook">Facebook</option>
           </select>
         </div>
+        <div class="scan-presets" id="channels-filter-bar" style="margin-top:9px;margin-bottom:0;">
+          <button class="kw-filter-btn active" type="button" data-ch-tab-filter="all">Tất cả</button>
+          <button class="kw-filter-btn" type="button" data-ch-tab-filter="scanned">Đã quét kênh</button>
+          <button class="kw-filter-btn" type="button" data-ch-tab-filter="reported">Có báo cáo</button>
+        </div>
       </div>
       <div id="channels-list" class="list-stack"></div>
       <div id="history-list" class="list-stack hidden"></div>
@@ -294,6 +299,6 @@
   </div>
 
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>

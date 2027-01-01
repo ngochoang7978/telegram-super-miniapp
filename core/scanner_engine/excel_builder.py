@@ -32,10 +32,19 @@ def _format_pubdate(ts: int) -> str:
     return datetime.fromtimestamp(ts, tz=VN_TZ).strftime("%Y-%m-%d %H:%M")
 
 
-def _safe_filename(name: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", (name or "").strip())
-    cleaned = re.sub(r"\s+", "_", cleaned).strip("._")
-    return cleaned[:48] or "channel"
+def _safe_filename(name: str, max_len: int = 56) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f\r\n\t]+', " ", (name or "").strip())
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
+    return cleaned[:max_len].rstrip(" ._-") or "channel"
+
+
+def _fmt_compact_stat(val: int) -> str:
+    n = int(val or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K".replace(".0K", "K")
+    return str(n)
 
 
 def _estimate_row_height(title: str) -> float:
@@ -67,12 +76,19 @@ def build_channel_excel(scan: ChannelScanResult, outputs_dir: Path) -> Path:
             v.url,
         ])
 
-    stamp = datetime.now(tz=VN_TZ).strftime("%Y%m%d_%H%M")
     plat_map = {"bilibili": "Bilibili", "douyin": "Douyin", "youtube": "YouTube", "tiktok": "TikTok", "facebook": "Facebook"}
     plat_label = plat_map.get(str(getattr(scan, "platform", "bilibili")).lower(), "Channel")
-    ch_id = _safe_filename(str(getattr(scan, "channel_id", "") or scan.mid or "ch"))[:24]
-    safe_name = _safe_filename(scan.channel_name_vi or scan.channel_name or ch_id)
-    out_path = outputs_dir / "scans" / f"{plat_label}_{safe_name}_{ch_id}_{stamp}.xlsx"
+    ch_id = _safe_filename(str(getattr(scan, "channel_id", "") or scan.mid or "ch"), max_len=24)
+    ch_display = _safe_filename(scan.channel_name_vi or scan.channel_name or ch_id, max_len=58)
+    total_views = sum(int(v.views or 0) for v in scan.videos)
+    total_comments = sum(int(v.comments_count or 0) for v in scan.videos)
+    stat_parts = [f"{len(scan.videos)} video"]
+    if total_views > 0:
+        stat_parts.append(f"{_fmt_compact_stat(total_views)} view")
+    if total_comments > 0:
+        stat_parts.append(f"{_fmt_compact_stat(total_comments)} bl")
+    fname = f"Quét kênh {plat_label} - {ch_display} ({', '.join(stat_parts)}).xlsx"
+    out_path = outputs_dir / "scans" / fname
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
     wb = Workbook()

@@ -300,7 +300,7 @@ def ensure_proposal_docx(cfg: Settings, slot_key: str, bvid: str) -> Path:
     )
     out_dir = cfg.outputs_dir / bvid
     out_dir.mkdir(parents=True, exist_ok=True)
-    out_name = sanitize_docx_filename(title_vi, bvid)
+    out_name = sanitize_docx_filename(title_vi, bvid, channel_name=vd.author, views=vd.views)
     out_path = out_dir / out_name
     build_complete_video_docx(
         vd,

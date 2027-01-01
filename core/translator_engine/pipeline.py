@@ -105,7 +105,14 @@ def run_pipeline(
             title_vi, summary_vi, translated_md, top_comments = translate_video_with_gemini(video_data, cfg)
 
             print("[3/3] Xuất 1 file .docx trọn gói (báo chí 3 cột Times New Roman)...")
-            docx_filename = sanitize_docx_filename(title_vi, routed.video_id)
+            docx_filename = sanitize_docx_filename(
+                title_vi,
+                routed.video_id,
+                channel_name=video_data.author,
+                views=video_data.views,
+                likes=video_data.likes,
+                comments=video_data.total_comments,
+            )
             out_dir = cfg.outputs_dir / routed.cache_key
             if out_dir.exists():
                 shutil.rmtree(out_dir, ignore_errors=True)
@@ -127,6 +134,8 @@ def run_pipeline(
             meta_channel_id = video_data.channel_id
             meta_channel_url = video_data.channel_url
             meta_views = video_data.views
+            meta_likes = video_data.likes
+            meta_comments = video_data.total_comments
             meta_duration = video_data.duration_sec
         elif routed.platform == "douyin":
             if not cfg.gemini_api_key:
@@ -141,7 +150,14 @@ def run_pipeline(
             title_vi, summary_vi, content_md, method_label = process_social_video_content(social_data, cfg, clean_vi=False)
 
             print("[3/3] Xuất 1 file .docx trọn gói (báo chí 3 cột Times New Roman)...")
-            docx_filename = sanitize_docx_filename(title_vi, routed.cache_key)
+            docx_filename = sanitize_docx_filename(
+                title_vi,
+                routed.cache_key,
+                channel_name=social_data.author,
+                views=social_data.views,
+                likes=social_data.likes,
+                comments=social_data.total_comments,
+            )
             out_dir = cfg.outputs_dir / routed.cache_key
             if out_dir.exists():
                 shutil.rmtree(out_dir, ignore_errors=True)
@@ -155,6 +171,8 @@ def run_pipeline(
             meta_channel_id = social_data.channel_id
             meta_channel_url = social_data.channel_url
             meta_views = social_data.views
+            meta_likes = social_data.likes
+            meta_comments = social_data.total_comments
             meta_duration = social_data.duration_sec
         else:
             print(f"[1/3] [{routed.platform.upper()}] Lấy phụ đề (hoặc audio siêu nhẹ): {routed.resolved_url}")
@@ -169,7 +187,14 @@ def run_pipeline(
             )
 
             print("[3/3] Xuất 1 file .docx trọn gói (báo chí 3 cột Times New Roman)...")
-            docx_filename = sanitize_docx_filename(title_vi, routed.cache_key)
+            docx_filename = sanitize_docx_filename(
+                title_vi,
+                routed.cache_key,
+                channel_name=social_data.author,
+                views=social_data.views,
+                likes=social_data.likes,
+                comments=social_data.total_comments,
+            )
             out_dir = cfg.outputs_dir / routed.cache_key
             if out_dir.exists():
                 shutil.rmtree(out_dir, ignore_errors=True)
@@ -183,6 +208,8 @@ def run_pipeline(
             meta_channel_id = social_data.channel_id
             meta_channel_url = social_data.channel_url
             meta_views = social_data.views
+            meta_likes = social_data.likes
+            meta_comments = social_data.total_comments
             meta_duration = social_data.duration_sec
 
         record_processed_video(
@@ -196,6 +223,8 @@ def run_pipeline(
             content_md=final_content_md,
             author=meta_author,
             views=meta_views,
+            likes=meta_likes,
+            comments=meta_comments,
             duration_sec=meta_duration,
             channel_id=meta_channel_id,
             channel_url=meta_channel_url,

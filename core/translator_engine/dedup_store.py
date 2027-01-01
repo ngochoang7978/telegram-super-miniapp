@@ -67,6 +67,7 @@ _MEM_INDEX: Dict[str, Any] = {}
 _MEM_ALIASES: Dict[str, str] = {}
 _MEM_CHANNELS: Dict[str, Dict[str, Any]] = {}
 _MEM_SCANNED_VIDEOS: Dict[str, List[Dict[str, Any]]] = {}
+_MEM_SCANNED_STEMS: set[str] = set()
 _MEM_CHANNEL_REPORTS: Dict[str, Dict[str, Any]] = {}
 _SYNC_IN_FLIGHT = False
 _SYNC_PENDING = False
@@ -583,16 +584,29 @@ def ensure_dedup_docx(cache_key: str, settings: Settings) -> Path:
     title_vi = str(art.get("title_vi") or art.get("title") or vid)
     summary_vi = str(art.get("summary_vi") or "")
     content_md = str(art.get("content_md") or "")
+    ch_name_doc = str(art.get("author") or (entry.get("channel_name") if isinstance(entry, dict) else "") or "")
+    views_doc = int(art.get("views") or 0)
+    likes_doc = int(art.get("likes") or 0)
+    comments_doc = int(art.get("comments") or 0)
     out_dir.mkdir(parents=True, exist_ok=True)
-    docx_path = out_dir / sanitize_docx_filename(title_vi, cache_key)
+    docx_path = out_dir / sanitize_docx_filename(
+        title_vi,
+        cache_key,
+        channel_name=ch_name_doc,
+        views=views_doc,
+        likes=likes_doc,
+        comments=comments_doc,
+    )
 
     if plat == "bilibili":
         vd = BilibiliVideoData(
             video_id=vid,
             url=str(art.get("url") or f"https://www.bilibili.com/video/{vid}"),
             title=str(art.get("title") or title_vi),
-            author=str(art.get("author") or "Bilibili"),
-            views=int(art.get("views") or 0),
+            author=ch_name_doc or "Bilibili",
+            views=views_doc,
+            likes=likes_doc,
+            total_comments=comments_doc,
             duration_sec=int(art.get("duration_sec") or 0),
         )
         build_complete_video_docx(vd, title_vi, content_md, [], docx_path, platform_name="Bilibili", summary_vi=summary_vi)
@@ -602,8 +616,10 @@ def ensure_dedup_docx(cache_key: str, settings: Settings) -> Path:
             video_id=vid,
             url=str(art.get("url") or ""),
             title=str(art.get("title") or title_vi),
-            author=str(art.get("author") or plat.title()),
-            views=int(art.get("views") or 0),
+            author=ch_name_doc or plat.title(),
+            views=views_doc,
+            likes=likes_doc,
+            total_comments=comments_doc,
             duration_sec=int(art.get("duration_sec") or 0),
         )
         build_social_video_docx(sd, title_vi, content_md, "Bản lưu Cloud", docx_path, summary_vi=summary_vi)
@@ -627,6 +643,8 @@ def record_processed_video(
     content_md: str = "",
     author: str = "",
     views: int = 0,
+    likes: int = 0,
+    comments: int = 0,
     duration_sec: int = 0,
     channel_id: str = "",
     channel_url: str = "",
@@ -687,6 +705,8 @@ def record_processed_video(
                 "channel_id": ch_id,
                 "channel_url": ch_url,
                 "views": int(views or 0),
+                "likes": int(likes or 0),
+                "comments": int(comments or 0),
                 "duration_sec": int(duration_sec or 0),
                 "title": orig_title,
                 "title_vi": title_vi,
@@ -761,11 +781,12 @@ def _schedule_channels_sync(settings: Settings) -> None:
 
 
 def sync_channels_from_cloud(settings: Settings) -> int:
-    """Pull channels_registry.json from private GitHub repo on startup."""
+    """Pull channels_registry.json and scanned_channels/ directory listing from private GitHub repo on startup."""
     _ensure_mem_loaded(settings)
     token = (settings.github_data_token or "").strip()
     repo = (settings.github_data_repo or "").strip()
     cloud_ch: Dict[str, Dict[str, Any]] = {}
+    cloud_scanned_stems: set[str] = set()
     if token and repo:
         url = f"https://api.github.com/repos/{repo}/contents/{_CHANNELS_CLOUD_FILE}"
         try:
@@ -779,10 +800,20 @@ def sync_channels_from_cloud(settings: Settings) -> int:
                         if isinstance(ch, dict):
                             cloud_ch = {str(k): v for k, v in ch.items() if isinstance(v, dict)}
                     print(f"[ChannelStore] Synced {len(cloud_ch)} channels from Cloud ({repo})")
+                sr = c.get(f"https://api.github.com/repos/{repo}/contents/scanned_channels")
+                if sr.status_code == 200 and isinstance(sr.json(), list):
+                    for item in sr.json():
+                        nm = str(item.get("name") or "")
+                        if nm.endswith(".json.gz"):
+                            cloud_scanned_stems.add(nm[:-8])
+                        elif nm.endswith(".json"):
+                            cloud_scanned_stems.add(nm[:-5])
+                    print(f"[ChannelStore] Indexed {len(cloud_scanned_stems)} Cloud scanned channel lists")
         except Exception as exc:
             print(f"[ChannelStore] Warning reading Cloud channels: {exc}")
 
     with _LOCK:
+        _MEM_SCANNED_STEMS.update(cloud_scanned_stems)
         for k, v in cloud_ch.items():
             if k not in _MEM_CHANNELS:
                 _MEM_CHANNELS[k] = dict(v)
@@ -991,14 +1022,22 @@ def load_channel_report(settings: Settings, channel_key: str) -> Optional[Dict[s
 
 
 def ensure_channel_report_docx(settings: Settings, channel_key: str) -> Path:
-    """Build or rebuild 11pt Times New Roman .docx report from Cloud-saved report in <0.2s."""
+    """Build or rebuild 11pt Times New Roman .docx report with rich filename from Cloud-saved report in <0.2s."""
     from ..scanner_engine.channel_analyzer import build_channel_report_docx
+    from .docx_builder import _fmt_compact_stat
 
     rep = load_channel_report(settings, channel_key)
     if not rep or not rep.get("report_md"):
         raise FileNotFoundError("Kênh này chưa có báo cáo phân tích. Hãy bấm 'Phân tích' trước.")
-    safe_name = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "_", str(rep.get("channel_name") or channel_key)).strip("._ ")[:48] or "kenh"
-    out_path = settings.outputs_dir / "channel_reports" / f"BaoCao_{safe_name}.docx"
+    ch_name = re.sub(r'[<>:"/\\|?*\x00-\x1f\r\n\t]+', " ", str(rep.get("channel_name") or channel_key)).strip(" ._-")[:54] or "kenh"
+    m = rep.get("metrics") or {}
+    total_v = int(m.get("total_videos") or rep.get("analyzed_videos_count") or 0)
+    total_views = int(m.get("total_views") or 0)
+    stats = [f"{total_v} video"]
+    if total_views > 0:
+        stats.append(f"{_fmt_compact_stat(total_views)} view")
+    fname = f"Báo cáo phân tích - {ch_name} ({', '.join(stats)}).docx"
+    out_path = settings.outputs_dir / "channel_reports" / fname
     return build_channel_report_docx(rep, out_path)
 
 
@@ -1087,6 +1126,7 @@ def save_scanned_channel_videos(
     lp = _local_scanned_channel_path(channel_key, settings)
     with _LOCK:
         _MEM_SCANNED_VIDEOS[channel_key] = compact
+        _MEM_SCANNED_STEMS.add(_safe_channel_file_stem(channel_key))
         _write_disk_json(lp, payload)
     if is_dedup_cloud_enabled(settings):
         threading.Thread(
@@ -1300,6 +1340,12 @@ def get_channel_stats(
             p = str(info.get("platform") or "other").lower()
             if pl and p != pl:
                 continue
+            stem = _safe_channel_file_stem(ck)
+            has_list = (
+                ck in _MEM_SCANNED_VIDEOS
+                or stem in _MEM_SCANNED_STEMS
+                or _local_scanned_channel_path(ck, settings).exists()
+            )
             groups[ck] = {
                 "channel_key": ck,
                 "platform": p,
@@ -1307,6 +1353,7 @@ def get_channel_stats(
                 "channel_name": str(info.get("channel_name") or "Chưa rõ kênh"),
                 "channel_url": str(info.get("channel_url") or ""),
                 "total_videos_scanned": int(info.get("total_videos_scanned") or 0),
+                "has_scanned_list": has_list,
                 "has_report": bool(info.get("has_report")),
                 "report_updated_at": str(info.get("report_updated_at") or ""),
                 "last_updated": str(info.get("updated_at") or ""),
@@ -1340,6 +1387,7 @@ def get_channel_stats(
                     "channel_name": ch_name or f"Chưa rõ kênh ({p.upper()})",
                     "channel_url": ch_url,
                     "total_videos_scanned": 0,
+                    "has_scanned_list": False,
                     "has_report": False,
                     "report_updated_at": "",
                     "last_updated": upd,
@@ -1386,9 +1434,17 @@ def get_channel_stats(
             grp.pop("videos", None)
         rows.append(grp)
 
-    # Single clean deterministic sort: known channels first, most downloaded first, newest updated first
+    # Priority sort: known channels with full scanned lists FIRST (newest first), then translated channels, then unknown buckets last
     rows.sort(key=lambda g: g["last_updated"], reverse=True)
-    rows.sort(key=lambda g: (1 if g["channel_key"].endswith("::unknown") else 0, -g["downloaded_count"], -g["total_videos_scanned"]))
+    rows.sort(
+        key=lambda g: (
+            1 if g["channel_key"].endswith("::unknown") else 0,
+            0 if g.get("has_scanned_list") else 1,
+            0 if g.get("has_report") else 1,
+            -g["downloaded_count"],
+            -g["total_videos_scanned"],
+        )
+    )
 
     return {
         "total_channels": len(rows),

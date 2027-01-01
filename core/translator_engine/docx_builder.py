@@ -34,12 +34,52 @@ HEX_SHADE_BOX = "F3F3F3"
 HEX_SHADE_BAR = "EBEBEB"
 
 
-def sanitize_docx_filename(title_vi: str, fallback_id: str) -> str:
-    cleaned = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", (title_vi or "").strip())
-    cleaned = re.sub(r"\s+", " ", cleaned).strip(" ._-")
-    if len(cleaned) > 90:
-        cleaned = cleaned[:90].rstrip(" ._-")
-    return f"{cleaned or fallback_id}.docx"
+def _fmt_compact_stat(val: int) -> str:
+    n = int(val or 0)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M".replace(".0M", "M")
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K".replace(".0K", "K")
+    return str(n)
+
+
+def sanitize_docx_filename(
+    title_vi: str,
+    fallback_id: str,
+    channel_name: str = "",
+    views: int = 0,
+    likes: int = 0,
+    comments: int = 0,
+) -> str:
+    """Build filename: 'Tiêu đề - Tên kênh (lượt xem, Tim, Bình luận).docx'."""
+    def _clean(raw: str, max_len: int) -> str:
+        s = re.sub(r'[\\/:*?"<>|\r\n\t]+', " ", (raw or "").strip())
+        s = re.sub(r"\s+", " ", s).strip(" ._-")
+        if len(s) > max_len:
+            s = s[:max_len].rstrip(" ._-")
+        return s
+
+    title_part = _clean(title_vi, 72) or fallback_id
+    ch_part = _clean(channel_name, 38)
+    if ch_part.lower() in ("không rõ", "unknown", "none"):
+        ch_part = ""
+
+    stat_parts = []
+    if int(views or 0) > 0:
+        stat_parts.append(f"{_fmt_compact_stat(views)} view")
+    if int(likes or 0) > 0:
+        stat_parts.append(f"{_fmt_compact_stat(likes)} tim")
+    if int(comments or 0) > 0:
+        stat_parts.append(f"{_fmt_compact_stat(comments)} bl")
+
+    name = title_part
+    if ch_part:
+        name = f"{name} - {ch_part}"
+    if stat_parts:
+        name = f"{name} ({', '.join(stat_parts)})"
+    if len(name) > 155:
+        name = name[:155].rstrip(" ._-(")
+    return f"{name}.docx"
 
 
 def _fmt_duration(seconds: int) -> str:
