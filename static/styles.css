@@ -54,7 +54,6 @@ body {
   box-shadow: 0 2px 6px rgba(0, 0, 0, 0.16);
 }
 .topbar-title { font-weight: 800; font-size: 15.5px; color: #FFFFFF; letter-spacing: -0.2px; }
-.topbar-sub { font-size: 11px; color: rgba(255, 255, 255, 0.82); font-weight: 500; }
 .topbar-badges { display: flex; gap: 6px; }
 .badge-header {
   display: inline-flex;
@@ -248,7 +247,7 @@ textarea:focus, input:focus, select:focus {
 .meta-chip { display: inline-flex; align-items: center; gap: 4px; }
 .item-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 
-.scan-header, .planner-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
+.scan-header { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 10px; }
 .week-nav { display: flex; gap: 5px; align-items: center; }
 
 .queue-header {
@@ -308,16 +307,6 @@ textarea:focus, input:focus, select:focus {
   font-size: 13.3px;
   color: var(--text);
   line-height: 1.35;
-}
-.prop-summary {
-  font-size: 12px;
-  color: var(--hint);
-  margin: 4px 0 7px;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  overflow: hidden;
-  line-height: 1.4;
 }
 .prop-progress {
   margin-top: 9px;
@@ -391,17 +380,6 @@ textarea:focus, input:focus, select:focus {
   line-height: 1.68;
   color: #111827;
 }
-.reader-summary-box {
-  background: var(--red-tint);
-  border-left: 3.5px solid var(--red);
-  border-radius: 8px;
-  padding: 10px 12px;
-  margin-bottom: 14px;
-  font-family: "Times New Roman", Times, "Noto Serif", Georgia, serif;
-  font-size: 14.5px;
-  line-height: 1.55;
-}
-.reader-summary-box b { color: var(--red); display: block; margin-bottom: 3px; }
 .reader-article {
   font-family: "Times New Roman", Times, "Noto Serif", Georgia, serif;
   font-size: 15.5px;
@@ -419,35 +397,6 @@ textarea:focus, input:focus, select:focus {
   flex-shrink: 0;
 }
 .reader-foot .btn { flex: 1; min-width: 96px; }
-
-/* Pace Selector */
-.pace-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  margin-top: 10px;
-  padding-top: 10px;
-  border-top: 1px solid var(--border);
-  font-size: 13px;
-  font-weight: 600;
-}
-.pace-pills { display: flex; gap: 5px; }
-.pill {
-  border: 1.5px solid var(--border);
-  background: #FFFFFF;
-  color: var(--text);
-  border-radius: 9px;
-  padding: 5px 11px;
-  font-weight: 700;
-  font-size: 12.5px;
-  cursor: pointer;
-}
-.pill.active {
-  background: var(--red);
-  color: #FFFFFF;
-  border-color: var(--red);
-}
 
 /* Subtabs */
 .subtab-row { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }

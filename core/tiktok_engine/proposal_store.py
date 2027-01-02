@@ -16,6 +16,7 @@ from core.translator_engine.browser_collector import BilibiliVideoData
 from core.translator_engine.dedup_store import (
     _gh_put_file,
     _schedule_cloud_sync as _schedule_dedup_cloud_sync,
+    load_article_content,
     sync_slot_selection_to_kho,
     upsert_proposal_into_kho,
 )
@@ -119,6 +120,32 @@ def sync_proposals_from_cloud(cfg: Settings) -> int:
         return len(_MEM_SLOTS)
 
 
+def _lean_proposal_entry(p: Dict[str, Any]) -> Dict[str, Any]:
+    """Store lean metadata only in slot_proposals.json; full article text lives in Kho articles/{cache_key}.json."""
+    bv = str(p.get("bvid") or "")
+    ck = str(p.get("cache_key") or bv)
+    out: Dict[str, Any] = {
+        "bvid": bv,
+        "cache_key": ck,
+        "platform": str(p.get("platform") or ("bilibili" if bv.startswith("BV") else "bilibili")).lower(),
+        "url": str(p.get("url") or ""),
+        "author": str(p.get("author") or ""),
+        "views": int(p.get("views") or 0),
+        "duration": str(p.get("duration") or ""),
+        "title_zh": str(p.get("title_zh") or "")[:200],
+        "title_vi": str(p.get("title_vi") or p.get("title_zh") or "")[:200],
+        "selected": bool(p.get("selected")),
+        "has_content": bool(p.get("has_content") or p.get("content_md") or ck),
+    }
+    if p.get("from_kho"):
+        out["from_kho"] = True
+    if p.get("docx_folder"):
+        out["docx_folder"] = str(p.get("docx_folder"))
+    if p.get("docx_filename"):
+        out["docx_filename"] = str(p.get("docx_filename"))
+    return out
+
+
 def _push_cloud_sync(cfg: Settings) -> bool:
     token = (cfg.github_data_token or "").strip()
     repo = (cfg.github_data_repo or "").strip()
@@ -126,15 +153,21 @@ def _push_cloud_sync(cfg: Settings) -> bool:
         return False
 
     with _LOCK:
-        # Keep latest 60 slots so file stays crisp & fast even after months of usage
+        # Keep latest 60 lean metadata slots (~90% smaller than duplicating full article bodies!)
         items = sorted(
             _MEM_SLOTS.items(),
             key=lambda kv: str(kv[1].get("updated_at") or ""),
             reverse=True,
         )[:60]
-        snapshot = {k: v for k, v in items}
+        snapshot: Dict[str, Dict[str, Any]] = {}
+        for k, v in items:
+            if not isinstance(v, dict):
+                continue
+            lean_rec = dict(v)
+            lean_rec["proposals"] = [_lean_proposal_entry(p) for p in (v.get("proposals") or []) if isinstance(p, dict)]
+            snapshot[k] = lean_rec
 
-    body = json.dumps({"version": 1, "slots": snapshot}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    body = json.dumps({"version": 2, "slots": snapshot}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     return _gh_put_file(
         token=token,
         repo=repo,
@@ -195,7 +228,7 @@ def get_slot_proposals_summary(cfg: Settings, slot_key: str) -> List[Dict[str, A
                 "title_vi": str(p.get("title_vi") or p.get("title_zh") or ""),
                 "selected": bool(p.get("selected")),
                 "from_kho": bool(p.get("from_kho")),
-                "has_content": bool(p.get("content_md")),
+                "has_content": bool(p.get("has_content") or p.get("content_md") or p.get("cache_key") or bv),
             })
         return out
 
@@ -209,14 +242,28 @@ def get_slot_seen_bvids(cfg: Settings, slot_key: str) -> List[str]:
 
 def get_proposal_detail(cfg: Settings, slot_key: str, bvid: str) -> Optional[Dict[str, Any]]:
     _ensure_loaded(cfg)
+    found: Optional[Dict[str, Any]] = None
     with _LOCK:
         rec = _MEM_SLOTS.get(slot_key)
         if not rec:
             return None
         for p in rec.get("proposals") or []:
-            if str(p.get("bvid")) == bvid:
-                return dict(p)
+            if str(p.get("bvid")) == bvid or str(p.get("cache_key") or "") == bvid:
+                found = dict(p)
+                break
+    if not found:
         return None
+    # Single source of truth: fetch full article text from Kho articles/{cache_key}.json if stripped from lean slot record
+    if not (found.get("content_md") or "").strip():
+        ck = str(found.get("cache_key") or found.get("bvid") or bvid).strip()
+        art = load_article_content(ck, cfg)
+        if art and art.get("content_md"):
+            found["content_md"] = str(art.get("content_md") or "")
+            if not found.get("author") and art.get("author"):
+                found["author"] = str(art.get("author") or "")
+            if not found.get("views") and art.get("views"):
+                found["views"] = int(art.get("views") or 0)
+    return found
 
 
 def save_slot_proposals(
@@ -229,20 +276,7 @@ def save_slot_proposals(
 ) -> None:
     _ensure_loaded(cfg)
     sched_date = slot_key.split("_", 1)[0] if "_" in slot_key else ""
-    with _LOCK:
-        prev = _MEM_SLOTS.get(slot_key) or {}
-        seen = list(dict.fromkeys([str(x) for x in (prev.get("seen_bvids") or [])] + [str(p.get("bvid") or "") for p in proposals if p.get("bvid")]))
-        _MEM_SLOTS[slot_key] = {
-            "slot_key": slot_key,
-            "topic_code": topic_code,
-            "topic_name": topic_name,
-            "keyword_zh": keyword_zh,
-            "updated_at": _now_iso(cfg.timezone_offset_hours),
-            "seen_bvids": seen[-30:],
-            "proposals": proposals,
-        }
-        _save_local(cfg, _MEM_SLOTS)
-    # Link every proposal bidirectionally to Kho (dedup_registry + articles + channels)
+    # 1. Save full article text into Kho (single source of truth) BEFORE storing lean slot metadata
     for p in proposals:
         upsert_proposal_into_kho(
             cfg,
@@ -253,6 +287,20 @@ def save_slot_proposals(
             topic_name=topic_name,
             sync_cloud=False,
         )
+    lean_props = [_lean_proposal_entry(p) for p in proposals]
+    with _LOCK:
+        prev = _MEM_SLOTS.get(slot_key) or {}
+        seen = list(dict.fromkeys([str(x) for x in (prev.get("seen_bvids") or [])] + [str(p.get("bvid") or "") for p in proposals if p.get("bvid")]))
+        _MEM_SLOTS[slot_key] = {
+            "slot_key": slot_key,
+            "topic_code": topic_code,
+            "topic_name": topic_name,
+            "keyword_zh": keyword_zh,
+            "updated_at": _now_iso(cfg.timezone_offset_hours),
+            "seen_bvids": seen[-30:],
+            "proposals": lean_props,
+        }
+        _save_local(cfg, _MEM_SLOTS)
     _schedule_dedup_cloud_sync(cfg)
     _schedule_cloud_sync(cfg)
 
@@ -314,7 +362,7 @@ def attach_kho_article_to_slot(
     plat = str(article.get("platform") or "bilibili").strip().lower()
     vid = str(article.get("video_id") or ck).strip()
     sched_date = slot_key.split("_", 1)[0] if "_" in slot_key else ""
-    new_prop: Dict[str, Any] = {
+    new_prop: Dict[str, Any] = _lean_proposal_entry({
         "bvid": ck,
         "cache_key": ck,
         "video_id": vid,
@@ -325,11 +373,10 @@ def attach_kho_article_to_slot(
         "duration": str(article.get("duration") or ""),
         "title_zh": str(article.get("title") or article.get("title_vi") or vid),
         "title_vi": str(article.get("title_vi") or article.get("title") or vid),
-        "summary_vi": "",
-        "content_md": merge_translation_into_continuous_prose(str(article.get("content_md") or "")),
+        "has_content": True,
         "selected": bool(auto_select),
         "from_kho": True,
-    }
+    })
     with _LOCK:
         rec = _MEM_SLOTS.get(slot_key) or {
             "slot_key": slot_key,
@@ -367,11 +414,12 @@ def attach_kho_article_to_slot(
 
 
 def reconcile_proposals_into_kho(cfg: Settings) -> int:
-    """Backfill/reconcile all existing slot proposals into Kho on boot so old Xây kênh articles appear in Kho."""
+    """Backfill legacy proposals into Kho and strip duplicate full text from slot_proposals.json (~90% smaller)."""
     _ensure_loaded(cfg)
     with _LOCK:
         snapshot = list(_MEM_SLOTS.items())
     synced = 0
+    stripped_any = False
     for slot_key, rec in snapshot:
         if not isinstance(rec, dict):
             continue
@@ -381,6 +429,8 @@ def reconcile_proposals_into_kho(cfg: Settings) -> int:
         for p in rec.get("proposals") or []:
             if not isinstance(p, dict):
                 continue
+            if p.get("content_md"):
+                stripped_any = True
             ck = upsert_proposal_into_kho(
                 cfg,
                 p,
@@ -392,9 +442,18 @@ def reconcile_proposals_into_kho(cfg: Settings) -> int:
             )
             if ck:
                 synced += 1
+    if stripped_any:
+        with _LOCK:
+            for rec in _MEM_SLOTS.values():
+                if isinstance(rec, dict) and isinstance(rec.get("proposals"), list):
+                    rec["proposals"] = [
+                        _lean_proposal_entry(p) for p in rec["proposals"] if isinstance(p, dict)
+                    ]
+            _save_local(cfg, _MEM_SLOTS)
+        _schedule_cloud_sync(cfg)
     if synced > 0:
         _schedule_dedup_cloud_sync(cfg)
-        print(f"[ProposalStore] Reconciled {synced} Xây kênh proposal articles into Kho")
+        print(f"[ProposalStore] Reconciled {synced} Xây kênh articles into Kho (lean_compacted={stripped_any})")
     return synced
 
 

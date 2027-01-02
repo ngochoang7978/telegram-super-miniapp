@@ -223,25 +223,6 @@ def _fetch_channel_name_fallback(mid: int, client: httpx.Client, mixin_key: str)
     return ""
 
 
-def resolve_input_mid(raw_input: str, settings: Settings) -> Tuple[int, str]:
-    """Quickly resolve a channel URL, UID, b23.tv link, or video URL into (mid, channel_name) with minimal API calls."""
-    text = (raw_input or "").strip()
-    if re.fullmatch(r"\d{1,16}", text):
-        return int(text), ""
-
-    cookies = load_cookies_readonly(settings.bilibili_cookies_file)
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Referer": "https://www.bilibili.com/",
-        "Origin": "https://www.bilibili.com",
-        "Accept": "application/json, text/plain, */*",
-        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-    }
-    with httpx.Client(headers=headers, cookies=cookies, follow_redirects=True, timeout=20.0) as client:
-        _ensure_buvid_cookies(client)
-        return resolve_channel_mid(text, client)
-
-
 def scan_channel(
     raw_input: str,
     settings: Settings,

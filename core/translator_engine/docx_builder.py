@@ -558,10 +558,6 @@ def _add_closing_ornament(doc: Any) -> None:
     _add_run(p, "— HẾT BẢN DỊCH —", size_pt=11.0, bold=True, color=COLOR_DARK)
 
 
-def _count_segments(lines: List[str]) -> int:
-    return sum(1 for ln in lines if ln.strip().startswith("### ["))
-
-
 def build_complete_video_docx(
     video_data: BilibiliVideoData,
     title_vi: str,

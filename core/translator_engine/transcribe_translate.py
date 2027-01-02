@@ -350,55 +350,6 @@ def parse_delimited_translation(raw_text: str, fallback_title: str) -> Tuple[str
     return title_vi, summary_vi, markdown, c_map
 
 
-def summarize_vietnamese_content(
-    title: str,
-    content_text: str,
-    settings: Settings,
-    client: Optional[genai.Client] = None,
-) -> str:
-    """Generate a concise 3-5 sentence executive overview of the full video using a compact sampled digest."""
-    plain = re.sub(r"^#+\s*.*$", "", content_text or "", flags=re.MULTILINE)
-    plain = re.sub(r"\s+", " ", plain).strip()
-    if not plain:
-        return ""
-
-    if not settings.gemini_api_key:
-        return (plain[:320].rsplit(" ", 1)[0] + "...") if len(plain) > 320 else plain
-
-    # Build a compact ~6,000-char digest spanning start + middle + end so even 60-min videos use minimal tokens
-    if len(plain) <= 6500:
-        digest = plain
-    else:
-        mid = len(plain) // 2
-        digest = (
-            "[PHẦN ĐẦU]\n"
-            + plain[:2300]
-            + "\n\n[PHẦN GIỮA]\n"
-            + plain[max(0, mid - 1150) : mid + 1150]
-            + "\n\n[PHẦN CUỐI]\n"
-            + plain[-2000:]
-        )
-
-    prompt = (
-        "Hãy viết 1 đoạn TÓM TẮT SƠ LƯỢC nội dung chính của toàn bộ video dưới đây bằng tiếng Việt tự nhiên, súc tích.\n"
-        "YÊU CẦU:\n"
-        "- Đúng 1 đoạn văn liền mạch dài 3 đến 5 câu (khoảng 70–130 từ).\n"
-        "- Nêu rõ: video nói về chủ đề gì, các luận điểm/nội dung trọng tâm chính và thông điệp/giá trị cốt lõi rút ra.\n"
-        "- KHÔNG dùng gạch đầu dòng, KHÔNG tiêu đề, KHÔNG lời mở đầu kiểu 'Dưới đây là tóm tắt'. Chỉ trả về đúng đoạn văn tóm tắt.\n\n"
-        f"Tiêu đề video: {title}\n\n"
-        f"NỘI DUNG TRÍCH YẾU:\n{digest}"
-    )
-    try:
-        cli = client or _create_gemini_client(settings.gemini_api_key)
-        raw = _generate_with_fallback(cli, settings.gemini_model, prompt, temperature=0.2, max_output_tokens=450)
-        cleaned = re.sub(r"\s+", " ", re.sub(r"^#+\s*|\*\*|\*", "", raw)).strip()
-        if cleaned:
-            return cleaned
-    except Exception as exc:
-        print(f"      -> Cảnh báo không tạo được tóm tắt đầu bài ({str(exc)[:70]}) -> dùng trích đoạn mở đầu.")
-    return (plain[:320].rsplit(" ", 1)[0] + "...") if len(plain) > 320 else plain
-
-
 def _repair_missing_blocks(
     client: genai.Client,
     markdown: str,

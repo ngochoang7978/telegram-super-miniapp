@@ -252,43 +252,6 @@ def translate_chinese_channel_name(orig_name: str, settings: Settings) -> str:
         return orig
 
 
-def translate_channel_names_batch(names: List[str], settings: Settings) -> Dict[str, str]:
-    """Batch-translate multiple Chinese channel names in 1 Gemini Flash-Lite call -> {orig: 'orig (vi)'}."""
-    unique: List[str] = []
-    seen = set()
-    for raw in names:
-        n = _normalize_line(raw)
-        if not n or n in seen or not has_chinese_chars(n) or is_bilingual_channel_name(n):
-            continue
-        seen.add(n)
-        unique.append(n)
-    if not unique or not settings.gemini_api_key:
-        return {}
-
-    indexed = [(i + 1, nm) for i, nm in enumerate(unique)]
-    body = "\n".join(f"K{idx}|{nm}" for idx, nm in indexed)
-    prompt = (
-        "Dịch danh sách tên kênh tiếng Trung dưới đây sang tiếng Việt ngắn gọn, tự nhiên. "
-        "Bắt buộc giữ nguyên mã K<số>| ở đầu mỗi dòng, chỉ viết nghĩa tiếng Việt sau dấu | "
-        "(không lặp lại chữ Trung, không ngoặc đơn, không giải thích):\n"
-        f"{body}"
-    )
-    client = genai.Client(api_key=settings.gemini_api_key)
-    raw_out, _, _, _ = _call_gemini(
-        client=client,
-        primary_model=settings.gemini_model,
-        prompt_text=prompt,
-        max_output_tokens=4096,
-    )
-    parsed = _parse_keyed_lines(raw_out)
-    result: Dict[str, str] = {}
-    for idx, nm in indexed:
-        vi = parsed.get(idx, "")
-        if vi:
-            result[nm] = format_bilingual_channel_name(nm, vi)
-    return result
-
-
 def _is_already_vietnamese(text: str) -> bool:
     s = (text or "").strip()
     if not s or _CJK_RE.search(s):

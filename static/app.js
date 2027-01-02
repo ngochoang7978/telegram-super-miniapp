@@ -16,6 +16,7 @@
     selectedDate: "",
     todayIso: "",
     monthPlanData: null,
+    monthPlanCache: {}, // "YYYY-M" -> cached monthly payload for 0ms month navigation
     tiktokView: "calendar", // "calendar" | "monthlist" | "topics"
     monthStageFilter: "all",
     scanPlatform: "auto",
@@ -135,7 +136,7 @@
     haptic("light");
     document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === `tab-${name}`));
     document.querySelectorAll(".nav-btn").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
-    if (name === "tiktok") loadTikTokPlan();
+    if (name === "tiktok") loadTikTokPlan(false);
     if (name === "library") { loadStatus(); loadLibraryView(); }
   }
   document.querySelectorAll(".nav-btn").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.tab)));
@@ -897,33 +898,42 @@
     switchTab("tiktok");
   }
 
-  async function loadTikTokPlan() {
+  function applyMonthPlanData(data) {
+    state.monthPlanData = data;
+    state.planYear = data.year;
+    state.planMonth = data.month;
+    state.todayIso = data.today || state.todayIso;
+    state.monthPlanCache[`${data.year}-${data.month}`] = data;
+
+    const curPrefix = `${data.year}-${pad2(data.month)}-`;
+    if (!state.selectedDate || !state.selectedDate.startsWith(curPrefix)) {
+      state.selectedDate = (data.today && data.today.startsWith(curPrefix))
+        ? data.today
+        : `${data.year}-${pad2(data.month)}-01`;
+    }
+
+    document.getElementById("plan-month-title").textContent = `Tháng ${pad2(data.month)}/${data.year}`;
+    document.querySelectorAll("#pace-pills .cal-pace-btn").forEach((p) => {
+      p.classList.toggle("active", Number(p.dataset.pace) === data.pace);
+    });
+
+    renderMonthCalendarGrid();
+    renderSelectedDaySlots();
+    if (state.tiktokView === "monthlist") renderMonthList();
+  }
+
+  async function loadTikTokPlan(force = false) {
     try {
+      const ck = (state.planYear && state.planMonth) ? `${state.planYear}-${state.planMonth}` : "";
+      if (!force && ck && state.monthPlanCache[ck]) {
+        applyMonthPlanData(state.monthPlanCache[ck]);
+        return;
+      }
       const qs = (state.planYear && state.planMonth)
         ? `?year=${state.planYear}&month=${state.planMonth}`
         : "";
       const data = await api(`/api/tiktok/plan/month${qs}`);
-      state.monthPlanData = data;
-      state.planYear = data.year;
-      state.planMonth = data.month;
-      state.todayIso = data.today || state.todayIso;
-
-      // Keep selectedDate inside the currently loaded month
-      const curPrefix = `${data.year}-${pad2(data.month)}-`;
-      if (!state.selectedDate || !state.selectedDate.startsWith(curPrefix)) {
-        state.selectedDate = (data.today && data.today.startsWith(curPrefix))
-          ? data.today
-          : `${data.year}-${pad2(data.month)}-01`;
-      }
-
-      document.getElementById("plan-month-title").textContent = `Tháng ${pad2(data.month)}/${data.year}`;
-      document.querySelectorAll("#pace-pills .cal-pace-btn").forEach((p) => {
-        p.classList.toggle("active", Number(p.dataset.pace) === data.pace);
-      });
-
-      renderMonthCalendarGrid();
-      renderSelectedDaySlots();
-      if (state.tiktokView === "monthlist") renderMonthList();
+      applyMonthPlanData(data);
     } catch (err) {
       document.getElementById("tiktok-slots-list").innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
     }
@@ -1047,12 +1057,29 @@
 
     wrap.querySelectorAll("[data-cycle-id]").forEach((b) => {
       b.addEventListener("click", async () => {
-        const curIdx = STATUS_CYCLE.indexOf(b.dataset.cur);
+        const sid = Number(b.dataset.cycleId);
+        const prevSt = b.dataset.cur;
+        const curIdx = STATUS_CYCLE.indexOf(prevSt);
         const nextSt = STATUS_CYCLE[(curIdx + 1) % STATUS_CYCLE.length];
-        await api(`/api/tiktok/slot/${b.dataset.cycleId}/status`, { method: "POST", body: JSON.stringify({ status: nextSt }) });
+        // Instant optimistic UI update (0ms)
+        const targetSlot = (state.monthPlanData && state.monthPlanData.slots || []).find((x) => x.id === sid);
+        if (targetSlot) {
+          targetSlot.status = nextSt;
+          renderMonthCalendarGrid();
+          renderSelectedDaySlots();
+        }
         haptic("light");
         toast(STATUS_LABEL[nextSt]);
-        loadTikTokPlan();
+        try {
+          await api(`/api/tiktok/slot/${sid}/status`, { method: "POST", body: JSON.stringify({ status: nextSt }) });
+        } catch (err) {
+          if (targetSlot) {
+            targetSlot.status = prevSt;
+            renderMonthCalendarGrid();
+            renderSelectedDaySlots();
+          }
+          toast(`Lỗi: ${err.message}`);
+        }
       });
     });
     wrap.querySelectorAll("[data-copy]").forEach((b) => {
@@ -1146,14 +1173,15 @@
       } else if (job.status === "done") {
         delete state.slotJobs[slotId];
         state.channelVideosCache = {};
+        state.monthPlanCache = {};
         haptic("medium");
         toast("Đã tạo xong 3 bản dịch & lưu vào Kho!");
         loadStatus();
-        loadTikTokPlan();
+        loadTikTokPlan(true);
       } else {
         delete state.slotJobs[slotId];
         toast(`Lỗi: ${job.error || "Tạo 3 bản dịch thất bại"}`);
-        loadTikTokPlan();
+        loadTikTokPlan(true);
       }
     });
   }
@@ -1192,10 +1220,20 @@
     try {
       await api(`/api/tiktok/slot/${slotId}/proposals/${encodeURIComponent(bvid)}/select`, { method: "POST" });
       state.channelVideosCache = {};
+      // Instant local cache update (0ms)
+      const targetSlot = (state.monthPlanData && state.monthPlanData.slots || []).find((x) => x.id === slotId);
+      if (targetSlot) {
+        (targetSlot.proposals || []).forEach((p) => { p.selected = (p.bvid === bvid || p.cache_key === bvid); });
+        if (targetSlot.status === "planned") targetSlot.status = "scripted";
+        renderMonthCalendarGrid();
+        renderSelectedDaySlots();
+      } else {
+        state.monthPlanCache = {};
+        loadTikTokPlan(true);
+      }
       haptic("medium");
       toast("Đã chọn bài này để quay & đồng bộ Kho!");
       closeReaderModal();
-      loadTikTokPlan();
     } catch (err) {
       toast(`Lỗi: ${err.message}`);
     }
@@ -1293,8 +1331,9 @@
           month: state.planMonth || 0,
         }),
       });
+      state.monthPlanCache = {};
       toast(`${pace} bài/ngày`);
-      loadTikTokPlan();
+      loadTikTokPlan(true);
     });
   });
 
@@ -1583,6 +1622,7 @@
         body: JSON.stringify({ cache_key: state.attachTarget.cacheKey, scheduled_date: dt, slot_index: 1, auto_select: true }),
       });
       state.channelVideosCache = {};
+      state.monthPlanCache = {};
       haptic("medium");
       closeAttachModal();
       toast(`Đã gắn vào lịch ngày ${fmtShortVnDate(resp.scheduled_date)}!`);

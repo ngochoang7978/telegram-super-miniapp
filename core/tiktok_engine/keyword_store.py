@@ -13,6 +13,7 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from core.config import Settings
+from core.translator_engine.dedup_store import _gh_put_file
 
 _STORE_LOCK = threading.Lock()
 _CACHE_LOADED = False
@@ -104,40 +105,25 @@ def sync_from_cloud(cfg: Settings) -> int:
 
 
 def push_to_cloud_sync(cfg: Settings, items_snapshot: List[Dict[str, Any]]) -> bool:
-    """Persist custom_keywords.json to private GitHub repo (retries once on SHA conflict)."""
+    """Persist custom_keywords.json to private GitHub repo using shared serialized write lock."""
     token = (cfg.github_data_token or "").strip()
     repo = (cfg.github_data_repo or "").strip()
     if not token or not repo:
         return False
 
-    url = f"https://api.github.com/repos/{repo}/contents/{_GITHUB_FILE_PATH}"
-    body_text = json.dumps({"version": 1, "items": items_snapshot}, ensure_ascii=False, indent=2)
-    b64 = base64.b64encode(body_text.encode("utf-8")).decode("ascii")
-
-    for attempt in range(2):
-        try:
-            with httpx.Client(headers=_gh_headers(token), timeout=20.0) as c:
-                sha = None
-                get_r = c.get(url)
-                if get_r.status_code == 200:
-                    sha = get_r.json().get("sha")
-                payload: Dict[str, Any] = {
-                    "message": f"Sync {len(items_snapshot)} custom keywords",
-                    "content": b64,
-                }
-                if sha:
-                    payload["sha"] = sha
-                put_r = c.put(url, json=payload)
-                if put_r.status_code in (200, 201):
-                    return True
-                if put_r.status_code == 409 and attempt == 0:
-                    continue
-                print(f"[KeywordStore] GitHub sync failed: {put_r.status_code} {put_r.text[:200]}")
-                return False
-        except Exception as exc:
-            print(f"[KeywordStore] GitHub sync error: {exc}")
-            return False
-    return False
+    body_bytes = json.dumps(
+        {"version": 1, "items": items_snapshot},
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=_GITHUB_FILE_PATH,
+        raw_bytes=body_bytes,
+        message=f"Sync {len(items_snapshot)} custom keywords",
+        timeout=20.0,
+    )
 
 
 def _ensure_loaded(cfg: Settings) -> None:

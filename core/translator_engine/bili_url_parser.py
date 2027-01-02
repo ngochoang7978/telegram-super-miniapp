@@ -108,14 +108,3 @@ def _follow_redirect(url: str) -> str:
 def _extract_slug(url: str) -> str:
     cleaned = re.sub(r"[^0-9A-Za-z_-]", "_", url.split("?")[0].rstrip("/").split("/")[-1])
     return cleaned or "bilibili_video"
-
-
-def extract_video_id_quick(text: str) -> Optional[str]:
-    """Quickly extract BV/av ID without network calls if present."""
-    bv = BVID_RE.search(text or "")
-    if bv:
-        return bv.group(1)
-    av = AVID_RE.search(text or "")
-    if av:
-        return av.group(1).lower()
-    return None

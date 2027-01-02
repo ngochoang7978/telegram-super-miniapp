@@ -45,8 +45,6 @@ from core.tiktok_engine.keyword_store import (
 from core.tiktok_engine.planner import (
     apply_pace_to_month,
     ensure_monthly_plan,
-    ensure_weekly_plan,
-    get_active_week_bounds,
     local_today,
     solar_to_lunar_vn,
 )
@@ -295,12 +293,26 @@ def require_authorized_user(
 
 
 # ---------------------------------------------------------------------------
-# TikTok Assistant DB helper
+# TikTok Assistant DB helper (singleton initialized once per SQLite path!)
 # ---------------------------------------------------------------------------
+_DB_CACHE_LOCK = threading.Lock()
+_DB_INSTANCES: Dict[Path, AssistantDatabase] = {}
+_INDEX_HTML_CACHE: Tuple[float, str] = (0.0, "")
+
+
 def _get_tiktok_db(cfg: Settings) -> AssistantDatabase:
-    db = AssistantDatabase(cfg.sqlite_path)
-    db.initialize()
-    return db
+    db_path = cfg.sqlite_path.resolve()
+    cached = _DB_INSTANCES.get(db_path)
+    if cached is not None:
+        return cached
+    with _DB_CACHE_LOCK:
+        cached = _DB_INSTANCES.get(db_path)
+        if cached is not None:
+            return cached
+        db = AssistantDatabase(db_path)
+        db.initialize()
+        _DB_INSTANCES[db_path] = db
+        return db
 
 
 # ---------------------------------------------------------------------------
@@ -791,10 +803,14 @@ def _run_analyze_channel_job(
 # ---------------------------------------------------------------------------
 @app.api_route("/", methods=["GET", "HEAD"], response_class=HTMLResponse)
 async def serve_miniapp() -> HTMLResponse:
+    global _INDEX_HTML_CACHE
     idx = STATIC_DIR / "index.html"
     if not idx.exists():
         return HTMLResponse("<h1>Mini App UI chưa được khởi tạo.</h1>", status_code=404)
-    return HTMLResponse(idx.read_text(encoding="utf-8"))
+    mtime = idx.stat().st_mtime
+    if _INDEX_HTML_CACHE[0] != mtime or not _INDEX_HTML_CACHE[1]:
+        _INDEX_HTML_CACHE = (mtime, idx.read_text(encoding="utf-8"))
+    return HTMLResponse(_INDEX_HTML_CACHE[1])
 
 
 @app.get("/favicon.ico")
@@ -1158,47 +1174,6 @@ async def api_download_file(folder: str, filename: str) -> FileResponse:
 # ---------------------------------------------------------------------------
 # Routes: TikTok Assistant Planner & Topics APIs
 # ---------------------------------------------------------------------------
-@app.get("/api/tiktok/plan")
-async def api_tiktok_plan(
-    week_offset: int = Query(default=0, ge=-4, le=8),
-    _uid: Optional[int] = Depends(require_authorized_user),
-) -> Dict[str, Any]:
-    cfg = get_settings()
-    db = _get_tiktok_db(cfg)
-    base_mon, _ = get_active_week_bounds(db, offset_hours=cfg.timezone_offset_hours)
-    from datetime import timedelta
-
-    target_mon = base_mon + timedelta(days=week_offset * 7)
-    plan, slots = ensure_weekly_plan(db, target_mon)
-    pace = int(db.get_config("videos_per_day", "1") or "1")
-    return {
-        "pace": pace,
-        "week_number": plan.week_number,
-        "week_start": plan.week_start_date,
-        "week_end": plan.week_end_date,
-        "total_slots": len(slots),
-        "today": local_today(cfg.timezone_offset_hours).isoformat(),
-        "slots": [
-            {
-                "id": s.id,
-                "slot_key": make_slot_key(s.scheduled_date, s.slot_index),
-                "date": s.scheduled_date,
-                "weekday": s.day_of_week,
-                "slot_index": s.slot_index,
-                "topic_code": s.topic_code,
-                "topic_name": s.topic_name_vi,
-                "stage": s.topic_stage,
-                "priority_group": s.topic_priority,
-                "keyword_zh": s.keyword_zh,
-                "keyword_vi": s.suggested_angle_vi,
-                "status": s.status,
-                "proposals": get_slot_proposals_summary(cfg, make_slot_key(s.scheduled_date, s.slot_index)),
-            }
-            for s in slots
-        ],
-    }
-
-
 @app.get("/api/tiktok/plan/month")
 async def api_tiktok_plan_month(
     year: int = Query(default=0),

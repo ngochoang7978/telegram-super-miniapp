@@ -8,6 +8,7 @@ import json
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -66,7 +67,8 @@ _MEM_OUTPUTS_DIR: Optional[Path] = None
 _MEM_INDEX: Dict[str, Any] = {}
 _MEM_ALIASES: Dict[str, str] = {}
 _MEM_CHANNELS: Dict[str, Dict[str, Any]] = {}
-_MEM_SCANNED_VIDEOS: Dict[str, List[Dict[str, Any]]] = {}
+_MEM_SCANNED_VIDEOS: "OrderedDict[str, List[Dict[str, Any]]]" = OrderedDict()
+_MAX_SCANNED_CHANNELS_IN_RAM = 15
 _MEM_SCANNED_STEMS: set[str] = set()
 _MEM_CHANNEL_REPORTS: Dict[str, Dict[str, Any]] = {}
 _SYNC_IN_FLIGHT = False
@@ -325,28 +327,6 @@ def load_cache_index(settings: Settings) -> Dict[str, Any]:
     _ensure_mem_loaded(settings)
     with _LOCK:
         return dict(_MEM_INDEX)
-
-
-def save_cache_index(settings: Settings, index: Dict[str, Any]) -> None:
-    global _MEM_INDEX
-    _ensure_mem_loaded(settings)
-    with _LOCK:
-        _MEM_INDEX = dict(index)
-        _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
-
-
-def _load_aliases(settings: Settings) -> Dict[str, str]:
-    _ensure_mem_loaded(settings)
-    with _LOCK:
-        return dict(_MEM_ALIASES)
-
-
-def _save_aliases(settings: Settings, aliases: Dict[str, str]) -> None:
-    global _MEM_ALIASES
-    _ensure_mem_loaded(settings)
-    with _LOCK:
-        _MEM_ALIASES = dict(aliases)
-        _write_disk_json(_alias_index_path(settings), _MEM_ALIASES)
 
 
 def normalize_url_for_dedup(raw_url: str) -> str:
@@ -732,43 +712,6 @@ def record_processed_video(
             settings,
         )
     _schedule_cloud_sync(settings)
-
-
-def link_video_to_slot(
-    settings: Settings,
-    cache_key: str,
-    slot_key: str,
-    scheduled_date: str,
-    topic_code: str = "",
-    topic_name: str = "",
-    selected_for_slot: bool = False,
-    source: str = "xay_kenh",
-    sync_cloud: bool = True,
-) -> bool:
-    """Attach Xây kênh calendar slot metadata to a translated video in Kho."""
-    _ensure_mem_loaded(settings)
-    changed = False
-    with _LOCK:
-        entry = _MEM_INDEX.get(cache_key)
-        if not isinstance(entry, dict):
-            return False
-        updates = {
-            "source": str(entry.get("source") or source),
-            "slot_key": str(slot_key or ""),
-            "scheduled_date": str(scheduled_date or ""),
-            "topic_code": str(topic_code or ""),
-            "topic_name": str(topic_name or "")[:120],
-            "selected_for_slot": bool(selected_for_slot),
-        }
-        for k, v in updates.items():
-            if entry.get(k) != v:
-                entry[k] = v
-                changed = True
-        if changed:
-            _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
-    if changed and sync_cloud:
-        _schedule_cloud_sync(settings)
-    return changed
 
 
 def sync_slot_selection_to_kho(
@@ -1289,6 +1232,14 @@ def _push_scanned_videos_to_cloud(channel_key: str, payload: Dict[str, Any], set
     )
 
 
+def _put_scanned_videos_lru(channel_key: str, videos: List[Dict[str, Any]]) -> None:
+    """Store scanned videos in a bounded LRU RAM cache (protects Render 512MB RAM)."""
+    _MEM_SCANNED_VIDEOS[channel_key] = videos
+    _MEM_SCANNED_VIDEOS.move_to_end(channel_key)
+    while len(_MEM_SCANNED_VIDEOS) > _MAX_SCANNED_CHANNELS_IN_RAM:
+        _MEM_SCANNED_VIDEOS.popitem(last=False)
+
+
 def save_scanned_channel_videos(
     settings: Settings,
     channel_key: str,
@@ -1340,7 +1291,7 @@ def save_scanned_channel_videos(
     }
     lp = _local_scanned_channel_path(channel_key, settings)
     with _LOCK:
-        _MEM_SCANNED_VIDEOS[channel_key] = compact
+        _put_scanned_videos_lru(channel_key, compact)
         _MEM_SCANNED_STEMS.add(_safe_channel_file_stem(channel_key))
         _write_disk_json(lp, payload)
     if is_dedup_cloud_enabled(settings):
@@ -1353,10 +1304,11 @@ def save_scanned_channel_videos(
 
 
 def load_scanned_channel_videos(settings: Settings, channel_key: str) -> List[Dict[str, Any]]:
-    """Load scanned videos for a channel: RAM (<0.1ms) -> disk (<1ms) -> private GitHub Cloud (~0.3s)."""
+    """Load scanned videos for a channel: LRU RAM (<0.1ms) -> disk (<1ms) -> private GitHub Cloud (~0.3s)."""
     _ensure_mem_loaded(settings)
     with _LOCK:
         if channel_key in _MEM_SCANNED_VIDEOS:
+            _MEM_SCANNED_VIDEOS.move_to_end(channel_key)
             return list(_MEM_SCANNED_VIDEOS[channel_key])
 
     lp = _local_scanned_channel_path(channel_key, settings)
@@ -1364,7 +1316,7 @@ def load_scanned_channel_videos(settings: Settings, channel_key: str) -> List[Di
     if isinstance(local_raw.get("videos"), list):
         vids = [x for x in local_raw["videos"] if isinstance(x, dict)]
         with _LOCK:
-            _MEM_SCANNED_VIDEOS[channel_key] = vids
+            _put_scanned_videos_lru(channel_key, vids)
         return list(vids)
 
     token = (settings.github_data_token or "").strip()
@@ -1393,7 +1345,7 @@ def load_scanned_channel_videos(settings: Settings, channel_key: str) -> List[Di
                     if isinstance(parsed, dict) and isinstance(parsed.get("videos"), list):
                         vids = [x for x in parsed["videos"] if isinstance(x, dict)]
                         with _LOCK:
-                            _MEM_SCANNED_VIDEOS[channel_key] = vids
+                            _put_scanned_videos_lru(channel_key, vids)
                             _write_disk_json(lp, parsed)
                         return list(vids)
         except Exception as exc:
