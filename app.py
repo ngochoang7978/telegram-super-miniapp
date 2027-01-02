@@ -43,17 +43,22 @@ from core.tiktok_engine.keyword_store import (
     sync_from_cloud,
 )
 from core.tiktok_engine.planner import (
+    apply_pace_to_month,
+    ensure_monthly_plan,
     ensure_weekly_plan,
     get_active_week_bounds,
     local_today,
+    solar_to_lunar_vn,
 )
 from core.tiktok_engine.proposal_generator import generate_three_proposals_for_slot
 from core.tiktok_engine.proposal_store import (
+    attach_kho_article_to_slot,
     ensure_proposal_docx,
     get_proposal_detail,
     get_slot_proposals_summary,
     get_slot_seen_bvids,
     make_slot_key,
+    reconcile_proposals_into_kho,
     save_slot_proposals,
     select_slot_proposal,
     sync_proposals_from_cloud,
@@ -318,6 +323,10 @@ async def lifespan(_app: FastAPI):
                 fut.result()
             except Exception as boot_exc:
                 print(f"[Startup] Cloud sync warning: {boot_exc}")
+    try:
+        reconcile_proposals_into_kho(cfg)
+    except Exception as rec_exc:
+        print(f"[Startup] Proposal->Kho reconcile warning: {rec_exc}")
     if cfg.telegram_bot_token and cfg.space_url:
         TelegramAPI(cfg.telegram_bot_token).setup_webhook_and_menu(cfg.space_url, cfg.webhook_secret)
     else:
@@ -384,6 +393,8 @@ class SendChannelReportRequest(BaseModel):
 class PaceRequest(BaseModel):
     videos_per_day: int
     rebuild_next_week: bool = True
+    year: int = 0
+    month: int = 0
 
 
 class SlotStatusRequest(BaseModel):
@@ -401,6 +412,18 @@ class AddKeywordRequest(BaseModel):
 
 class GenerateProposalsRequest(BaseModel):
     replace: bool = False
+    natural_vn: bool = True
+
+
+class PrepareTodayRequest(BaseModel):
+    natural_vn: bool = True
+
+
+class AttachKhoArticleRequest(BaseModel):
+    cache_key: str
+    scheduled_date: str
+    slot_index: int = 1
+    auto_select: bool = True
 
 
 # ---------------------------------------------------------------------------
@@ -840,14 +863,16 @@ async def api_status(user_id: Optional[int] = Depends(require_authorized_user)) 
 async def api_history(
     q: str = Query(default=""),
     platform: str = Query(default=""),
-    limit: int = Query(default=40, ge=1, le=200),
+    source: str = Query(default=""),
+    limit: int = Query(default=80, ge=1, le=300),
     _uid: Optional[int] = Depends(require_authorized_user),
 ) -> Dict[str, Any]:
     cfg = get_settings()
     index = load_cache_index(cfg)
     ql = q.strip().lower()
     pl = platform.strip().lower()
-    rows = []
+    src_filter = source.strip().lower()
+    all_rows = []
     for k, v in index.items():
         if not isinstance(v, dict):
             continue
@@ -855,25 +880,59 @@ async def api_history(
         if pl and p_name != pl:
             continue
         title_vi = str(v.get("title_vi") or v.get("title") or k)
-        if ql and ql not in title_vi.lower() and ql not in k.lower():
+        ch_name = str(v.get("channel_name") or "")
+        topic_code = str(v.get("topic_code") or "")
+        slot_key = str(v.get("slot_key") or "")
+        sched_date = str(v.get("scheduled_date") or "")
+        selected_slot = bool(v.get("selected_for_slot"))
+        is_xk = bool(slot_key or str(v.get("source") or "") == "xay_kenh")
+        if ql and (
+            ql not in title_vi.lower()
+            and ql not in k.lower()
+            and ql not in ch_name.lower()
+            and ql not in topic_code.lower()
+        ):
             continue
         raw_p = str(v.get("docx_path") or "")
         dp = Path(raw_p) if raw_p else None
         exists = bool(dp and dp.exists())
-        rows.append({
+        all_rows.append({
             "cache_key": k,
             "platform": p_name or "bilibili",
             "video_id": str(v.get("video_id") or k),
             "title_vi": title_vi,
-            "channel_name": str(v.get("channel_name") or ""),
+            "channel_name": ch_name,
             "channel_url": str(v.get("channel_url") or ""),
             "updated_at": str(v.get("updated_at") or ""),
             "has_file": exists,
             "has_article": bool(v.get("has_article")) or (cfg.outputs_dir / k / "article.json").exists(),
             "download_url": f"/api/files/{dp.parent.name}/{urllib.parse.quote(dp.name)}" if exists and dp else "",
+            "source": "xay_kenh" if is_xk else str(v.get("source") or ""),
+            "slot_key": slot_key,
+            "scheduled_date": sched_date,
+            "topic_code": topic_code,
+            "topic_name": str(v.get("topic_name") or ""),
+            "selected_for_slot": selected_slot,
         })
+
+    xay_kenh_count = sum(1 for r in all_rows if r["source"] == "xay_kenh")
+    selected_count = sum(1 for r in all_rows if r["selected_for_slot"])
+
+    if src_filter == "xay_kenh":
+        rows = [r for r in all_rows if r["source"] == "xay_kenh"]
+    elif src_filter == "selected":
+        rows = [r for r in all_rows if r["selected_for_slot"]]
+    else:
+        rows = all_rows
+
     rows.sort(key=lambda x: x["updated_at"], reverse=True)
-    return {"total": len(rows), "items": rows[:limit]}
+    return {
+        "total": len(rows),
+        "total_all": len(all_rows),
+        "xay_kenh_count": xay_kenh_count,
+        "selected_count": selected_count,
+        "items": rows[:limit],
+    }
 
 
 @app.get("/api/channels")
@@ -960,6 +1019,8 @@ async def api_get_saved_article(
             status_code=404,
             detail="Bài viết này được dịch trước khi bật lưu toàn văn Cloud. Hãy bấm 'Dịch lại' 1 lần để lưu vĩnh viễn!",
         )
+    idx_entry = load_cache_index(cfg).get(cache_key)
+    meta = idx_entry if isinstance(idx_entry, dict) else {}
     return {
         "cache_key": cache_key,
         "platform": str(art.get("platform") or ""),
@@ -971,6 +1032,10 @@ async def api_get_saved_article(
         "summary_vi": "",
         "content_md": merge_translation_into_continuous_prose(str(art.get("content_md") or "")),
         "updated_at": str(art.get("updated_at") or ""),
+        "slot_key": str(meta.get("slot_key") or ""),
+        "scheduled_date": str(meta.get("scheduled_date") or ""),
+        "topic_code": str(meta.get("topic_code") or ""),
+        "selected_for_slot": bool(meta.get("selected_for_slot")),
     }
 
 
@@ -1134,6 +1199,77 @@ async def api_tiktok_plan(
     }
 
 
+@app.get("/api/tiktok/plan/month")
+async def api_tiktok_plan_month(
+    year: int = Query(default=0),
+    month: int = Query(default=0),
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    import calendar
+    from datetime import date, timedelta
+
+    cfg = get_settings()
+    db = _get_tiktok_db(cfg)
+    today_dt = local_today(cfg.timezone_offset_hours)
+    today_iso = today_dt.isoformat()
+
+    y = year if 2020 <= year <= 2035 else today_dt.year
+    m = month if 1 <= month <= 12 else today_dt.month
+
+    slots = ensure_monthly_plan(db, y, m)
+    pace = int(db.get_config("videos_per_day", "1") or "1")
+
+    days_in_month = calendar.monthrange(y, m)[1]
+    first_day = date(y, m, 1)
+    start_offset = first_day.weekday()  # Monday = 0
+    total_cells = ((start_offset + days_in_month + 6) // 7) * 7
+
+    grid_days: List[Dict[str, Any]] = []
+    for idx in range(total_cells):
+        dt = first_day + timedelta(days=idx - start_offset)
+        iso = dt.isoformat()
+        lun = solar_to_lunar_vn(dt, tz=float(cfg.timezone_offset_hours))
+        grid_days.append({
+            "date": iso,
+            "day": dt.day,
+            "month": dt.month,
+            "year": dt.year,
+            "weekday": dt.isoweekday(),
+            "outside": dt.month != m,
+            "is_today": iso == today_iso,
+            "lunar": lun,
+        })
+
+    slot_payloads = []
+    for s in slots:
+        sk = make_slot_key(s.scheduled_date, s.slot_index)
+        slot_payloads.append({
+            "id": s.id,
+            "slot_key": sk,
+            "date": s.scheduled_date,
+            "weekday": s.day_of_week,
+            "slot_index": s.slot_index,
+            "topic_code": s.topic_code,
+            "topic_name": s.topic_name_vi,
+            "stage": s.topic_stage,
+            "priority_group": s.topic_priority,
+            "keyword_zh": s.keyword_zh,
+            "keyword_vi": s.suggested_angle_vi,
+            "status": s.status,
+            "proposals": get_slot_proposals_summary(cfg, sk),
+        })
+
+    return {
+        "year": y,
+        "month": m,
+        "pace": pace,
+        "today": today_iso,
+        "total_slots": len(slot_payloads),
+        "days": grid_days,
+        "slots": slot_payloads,
+    }
+
+
 @app.post("/api/tiktok/pace")
 async def api_tiktok_pace(
     req: PaceRequest,
@@ -1143,15 +1279,11 @@ async def api_tiktok_pace(
     pace = max(1, min(5, int(req.videos_per_day)))
     db = _get_tiktok_db(cfg)
     db.set_config("videos_per_day", str(pace))
-    if req.rebuild_next_week:
-        from datetime import timedelta
-        from core.tiktok_engine.planner import apply_pace_to_week
-
-        base_mon, _ = get_active_week_bounds(db, offset_hours=cfg.timezone_offset_hours)
-        try:
-            apply_pace_to_week(db, base_mon + timedelta(days=7), pace)
-        except Exception:
-            ensure_weekly_plan(db, base_mon + timedelta(days=7))
+    if 2020 <= req.year <= 2035 and 1 <= req.month <= 12:
+        apply_pace_to_month(db, req.year, req.month)
+    elif req.rebuild_next_week:
+        today_dt = local_today(cfg.timezone_offset_hours)
+        apply_pace_to_month(db, today_dt.year, today_dt.month)
     return {"ok": True, "videos_per_day": pace}
 
 
@@ -1176,8 +1308,10 @@ def _run_slot_proposals_job(
     slot_id: int,
     slot_key: str,
     topic_code: str,
+    topic_name: str,
     keyword_zh: str,
     replace: bool,
+    natural_vn: bool = True,
 ) -> None:
     cfg = get_settings()
     try:
@@ -1189,12 +1323,13 @@ def _run_slot_proposals_job(
             exclude_bvids=exclude,
             progress_cb=lambda msg: _update_job(job_id, status="running", progress=msg),
             target_count=3,
+            natural_vn=natural_vn,
         )
-        save_slot_proposals(cfg, slot_key, topic_code, keyword_zh, proposals)
+        save_slot_proposals(cfg, slot_key, topic_code, keyword_zh, proposals, topic_name=topic_name)
         _update_job(
             job_id,
             status="done",
-            progress=f"Đã tạo sẵn {len(proposals)} bản dịch!",
+            progress=f"Đã tạo sẵn {len(proposals)} bản dịch & lưu vào Kho!",
             result={
                 "slot_id": slot_id,
                 "slot_key": slot_key,
@@ -1222,20 +1357,30 @@ async def api_generate_slot_proposals(
     slot_key = make_slot_key(slot.scheduled_date, slot.slot_index)
     jid = _create_job("proposals", f"{slot.topic_code}:{slot_key}", user_id=user_id, initial_status="queued")
     _TRANSLATE_EXECUTOR.submit(
-        _run_slot_proposals_job, jid, slot.id, slot_key, slot.topic_code, slot.keyword_zh, req.replace
+        _run_slot_proposals_job,
+        jid,
+        slot.id,
+        slot_key,
+        slot.topic_code,
+        slot.topic_name_vi,
+        slot.keyword_zh,
+        req.replace,
+        req.natural_vn,
     )
     return {"status": "queued", "job_id": jid, "slot_id": slot.id, "slot_key": slot_key}
 
 
 @app.post("/api/tiktok/proposals/prepare-today")
 async def api_prepare_today_proposals(
+    req: Optional[PrepareTodayRequest] = None,
     user_id: Optional[int] = Depends(require_authorized_user),
 ) -> Dict[str, Any]:
     cfg = get_settings()
     db = _get_tiktok_db(cfg)
-    today_iso = local_today(cfg.timezone_offset_hours).isoformat()
-    base_mon, _ = get_active_week_bounds(db, offset_hours=cfg.timezone_offset_hours)
-    _, slots = ensure_weekly_plan(db, base_mon)
+    natural_vn = req.natural_vn if req is not None else True
+    today_dt = local_today(cfg.timezone_offset_hours)
+    today_iso = today_dt.isoformat()
+    slots = ensure_monthly_plan(db, today_dt.year, today_dt.month)
 
     today_slots = [s for s in slots if s.scheduled_date == today_iso]
     if not today_slots:
@@ -1249,7 +1394,17 @@ async def api_prepare_today_proposals(
         if not s.keyword_zh:
             continue
         jid = _create_job("proposals", f"{s.topic_code}:{sk}", user_id=user_id, initial_status="queued")
-        _TRANSLATE_EXECUTOR.submit(_run_slot_proposals_job, jid, s.id, sk, s.topic_code, s.keyword_zh, False)
+        _TRANSLATE_EXECUTOR.submit(
+            _run_slot_proposals_job,
+            jid,
+            s.id,
+            sk,
+            s.topic_code,
+            s.topic_name_vi,
+            s.keyword_zh,
+            False,
+            natural_vn,
+        )
         jobs_started.append({"job_id": jid, "slot_id": s.id, "slot_key": sk})
 
     return {"ok": True, "started_count": len(jobs_started), "jobs": jobs_started}
@@ -1268,13 +1423,15 @@ async def api_get_proposal_detail(
     return {
         "slot_key": slot_key,
         "bvid": detail["bvid"],
+        "cache_key": str(detail.get("cache_key") or detail["bvid"]),
+        "platform": str(detail.get("platform") or "bilibili"),
         "url": detail.get("url", ""),
         "author": detail.get("author", ""),
         "views": int(detail.get("views") or 0),
         "duration": detail.get("duration", ""),
         "title_vi": detail.get("title_vi", ""),
-        "summary_vi": detail.get("summary_vi", ""),
-        "content_md": detail.get("content_md", ""),
+        "summary_vi": "",
+        "content_md": merge_translation_into_continuous_prose(str(detail.get("content_md") or "")),
         "selected": bool(detail.get("selected")),
     }
 
@@ -1291,12 +1448,84 @@ async def api_select_slot_proposal(
     if slot is None:
         raise HTTPException(status_code=404, detail="Không tìm thấy lịch quay này.")
     slot_key = make_slot_key(slot.scheduled_date, slot.slot_index)
-    chosen = select_slot_proposal(cfg, slot_key, bvid)
+    chosen = select_slot_proposal(
+        cfg,
+        slot_key,
+        bvid,
+        topic_code=slot.topic_code,
+        topic_name=slot.topic_name_vi,
+    )
     if not chosen:
         raise HTTPException(status_code=404, detail="Không tìm thấy bản dịch để chọn.")
     if slot.status == "planned":
         db.update_slot_status(slot_id, "scripted")
     return {"ok": True, "slot_id": slot_id, "slot_key": slot_key, "selected_bvid": bvid}
+
+
+@app.post("/api/tiktok/slot/attach-article")
+async def api_attach_kho_article_to_slot(
+    req: AttachKhoArticleRequest,
+    _uid: Optional[int] = Depends(require_authorized_user),
+) -> Dict[str, Any]:
+    from datetime import date
+
+    cfg = get_settings()
+    ck = (req.cache_key or "").strip()
+    sched_str = (req.scheduled_date or "").strip()
+    if not ck or not sched_str:
+        raise HTTPException(status_code=400, detail="Thiếu mã bài viết hoặc ngày dự kiến.")
+    try:
+        target_dt = date.fromisoformat(sched_str)
+    except ValueError as err:
+        raise HTTPException(status_code=400, detail="Định dạng ngày không hợp lệ (YYYY-MM-DD).") from err
+
+    idx = load_cache_index(cfg)
+    meta = idx.get(ck) if isinstance(idx.get(ck), dict) else {}
+    art = load_article_content(ck, cfg) or {}
+    if not meta and not art:
+        raise HTTPException(status_code=404, detail="Không tìm thấy bài dịch này trong Kho.")
+
+    article_payload = {
+        "cache_key": ck,
+        "platform": str(art.get("platform") or meta.get("platform") or "bilibili"),
+        "video_id": str(art.get("video_id") or meta.get("video_id") or ck),
+        "url": str(art.get("url") or meta.get("resolved_url") or ""),
+        "author": str(art.get("author") or meta.get("channel_name") or ""),
+        "views": int(art.get("views") or 0),
+        "duration": str(art.get("duration") or ""),
+        "title": str(art.get("title") or meta.get("title") or ""),
+        "title_vi": str(art.get("title_vi") or meta.get("title_vi") or ck),
+        "content_md": str(art.get("content_md") or ""),
+    }
+
+    db = _get_tiktok_db(cfg)
+    month_slots = ensure_monthly_plan(db, target_dt.year, target_dt.month)
+    day_slots = [s for s in month_slots if s.scheduled_date == sched_str]
+    if not day_slots:
+        raise HTTPException(status_code=404, detail="Không tìm thấy khung lịch cho ngày này.")
+
+    target_slot = next((s for s in day_slots if s.slot_index == req.slot_index), day_slots[0])
+    slot_key = make_slot_key(target_slot.scheduled_date, target_slot.slot_index)
+    attach_kho_article_to_slot(
+        cfg=cfg,
+        slot_key=slot_key,
+        topic_code=target_slot.topic_code,
+        topic_name=target_slot.topic_name_vi,
+        keyword_zh=target_slot.keyword_zh,
+        article=article_payload,
+        auto_select=req.auto_select,
+    )
+    if target_slot.status == "planned":
+        db.update_slot_status(target_slot.id, "scripted")
+
+    return {
+        "ok": True,
+        "slot_id": target_slot.id,
+        "slot_key": slot_key,
+        "scheduled_date": target_slot.scheduled_date,
+        "topic_code": target_slot.topic_code,
+        "title_vi": article_payload["title_vi"],
+    }
 
 
 @app.post("/api/tiktok/proposals/{slot_key}/{bvid}/send")

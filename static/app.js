@@ -11,7 +11,13 @@
 
   const initData = tg ? (tg.initData || "") : "";
   const state = {
-    weekOffset: 0,
+    planYear: 0,
+    planMonth: 0,
+    selectedDate: "",
+    todayIso: "",
+    monthPlanData: null,
+    tiktokView: "calendar", // "calendar" | "monthlist" | "topics"
+    monthStageFilter: "all",
     scanPlatform: "auto",
     scannedVideos: [],
     scanQueue: [],
@@ -21,6 +27,8 @@
     slotJobs: {}, // slot_id -> {jobId, progress}
     libMode: "channels", // "channels" | "videos"
     channelsTabFilter: "all", // "all" | "scanned" | "reported"
+    historySourceFilter: "", // "" | "xay_kenh" | "selected"
+    attachTarget: null, // { cacheKey, titleVi }
     openChannelKey: null,
     channelsCache: [],
     channelVideosCache: {}, // channelKey -> full videos payload
@@ -596,6 +604,8 @@
     state.openChannelKey = channelKey;
     document.querySelectorAll("#lib-subtabs .subtab").forEach((x) => x.classList.toggle("active", x.dataset.libtab === "channels"));
     document.getElementById("channels-list").classList.remove("hidden");
+    document.getElementById("channels-filter-bar").classList.remove("hidden");
+    document.getElementById("history-source-bar").classList.add("hidden");
     document.getElementById("history-list").classList.add("hidden");
     switchTab("library");
   }
@@ -837,139 +847,308 @@
     });
   }
 
-  // --- Tab 3: TikTok Planner & Interactive Topic Library ---
+  // --- Tab 1: Monthly Solar+Lunar Calendar Planner & Interactive Topic Library ---
   const STATUS_CYCLE = ["planned", "scripted", "filmed", "published"];
   const STATUS_LABEL = { planned: "Kế hoạch", scripted: "Kịch bản", filmed: "Đã quay", published: "Đã đăng", skipped: "Bỏ qua" };
   const DAY_VI = { 1: "Thứ 2", 2: "Thứ 3", 3: "Thứ 4", 4: "Thứ 5", 5: "Thứ 6", 6: "Thứ 7", 7: "CN" };
 
+  function pad2(n) { return String(n).padStart(2, "0"); }
+
+  function fmtShortVnDate(iso) {
+    if (!iso || iso.length < 10) return iso || "";
+    const parts = iso.slice(0, 10).split("-");
+    return parts.length === 3 ? `${parts[2]}/${parts[1]}` : iso;
+  }
+
+  function dotClassForStatus(st) {
+    if (st === "published") return "dot-published";
+    if (st === "scripted" || st === "filmed") return "dot-working";
+    return "dot-planned";
+  }
+
+  function getPlanNaturalVn() {
+    const el = document.getElementById("opt-plan-natural-vn");
+    return el ? Boolean(el.checked) : true;
+  }
+
+  function switchTikTokSubtab(viewName) {
+    state.tiktokView = viewName;
+    document.querySelectorAll("#tab-tiktok .subtab").forEach((x) => {
+      x.classList.toggle("active", x.dataset.subtab === viewName);
+    });
+    const mh = document.getElementById("month-header-bar");
+    if (mh) mh.classList.toggle("hidden", viewName === "topics");
+    document.getElementById("tiktok-calendar-wrap").classList.toggle("hidden", viewName !== "calendar");
+    document.getElementById("tiktok-monthlist-wrap").classList.toggle("hidden", viewName !== "monthlist");
+    document.getElementById("tiktok-topics-wrap").classList.toggle("hidden", viewName !== "topics");
+    if (viewName === "topics") loadTopics();
+    else if (viewName === "monthlist") renderMonthList();
+    else if (state.monthPlanData) { renderMonthCalendarGrid(); renderSelectedDaySlots(); }
+  }
+
+  async function jumpToCalendarDate(isoDate) {
+    if (!isoDate || isoDate.length < 10) return;
+    const [y, m] = isoDate.slice(0, 10).split("-").map(Number);
+    if (!y || !m) return;
+    state.planYear = y;
+    state.planMonth = m;
+    state.selectedDate = isoDate.slice(0, 10);
+    switchTikTokSubtab("calendar");
+    switchTab("tiktok");
+  }
+
   async function loadTikTokPlan() {
     try {
-      const data = await api(`/api/tiktok/plan?week_offset=${state.weekOffset}`);
-      document.getElementById("plan-title").textContent = `Tuần #${data.week_number} (${data.total_slots} video)`;
-      document.getElementById("plan-range").textContent = `${data.week_start} → ${data.week_end}`;
-      document.querySelectorAll("#pace-pills .pill").forEach((p) => p.classList.toggle("active", Number(p.dataset.pace) === data.pace));
+      const qs = (state.planYear && state.planMonth)
+        ? `?year=${state.planYear}&month=${state.planMonth}`
+        : "";
+      const data = await api(`/api/tiktok/plan/month${qs}`);
+      state.monthPlanData = data;
+      state.planYear = data.year;
+      state.planMonth = data.month;
+      state.todayIso = data.today || state.todayIso;
 
-      const wrap = document.getElementById("tiktok-slots-list");
-      wrap.innerHTML = data.slots.map((s) => {
-        const isToday = s.date === data.today;
-        const badgeCls = s.status === "published" ? "badge-ok" : (s.status === "filmed" || s.status === "scripted" ? "badge-red-soft" : "badge-muted");
-        const props = s.proposals || [];
-        const runningJob = state.slotJobs[s.id];
+      // Keep selectedDate inside the currently loaded month
+      const curPrefix = `${data.year}-${pad2(data.month)}-`;
+      if (!state.selectedDate || !state.selectedDate.startsWith(curPrefix)) {
+        state.selectedDate = (data.today && data.today.startsWith(curPrefix))
+          ? data.today
+          : `${data.year}-${pad2(data.month)}-01`;
+      }
 
-        let propsHtml = "";
-        if (runningJob) {
-          propsHtml = `
-            <div class="prop-progress">
-              <span class="spinner"></span>
-              <span>${esc(runningJob.progress || "Đang săn & dịch 3 video Bilibili...")}</span>
-            </div>`;
-        } else if (props.length) {
-          propsHtml = `
-            <div class="prop-box">
-              <div class="prop-box-head">
-                <span>3 bản dịch đề xuất</span>
-                <button class="btn btn-outline btn-sm" type="button" data-gen-slot="${s.id}" data-gen-replace="1" style="padding:4px 8px;font-size:11px;">
-                  ${ICONS.refresh} Đổi 3 bản khác
-                </button>
-              </div>
-              ${props.map((p, idx) => `
-                <div class="prop-item ${p.selected ? "prop-selected" : ""}">
-                  <div class="prop-item-top">
-                    <span class="badge ${p.selected ? "badge-ok" : "badge-red-soft"}">${p.selected ? `${ICONS.check} Đã chọn quay` : `Bản ${idx + 1}`}</span>
-                    <span class="card-sub">${Number(p.views || 0).toLocaleString()} view${p.duration ? ` · ${esc(p.duration)}` : ""}</span>
-                  </div>
-                  <div class="prop-title">${esc(p.title_vi)}</div>
-                  ${p.summary_vi ? `<div class="prop-summary">${esc(p.summary_vi)}</div>` : ""}
-                  <div class="item-actions">
-                    <button class="btn btn-primary btn-sm" type="button" data-read-sk="${esc(s.slot_key)}" data-read-bv="${esc(p.bvid)}" data-read-sid="${s.id}">${ICONS.doc} Đọc</button>
-                    <button class="btn btn-outline btn-sm" type="button" data-send-sk="${esc(s.slot_key)}" data-send-bv="${esc(p.bvid)}">${ICONS.send} Gửi .docx</button>
-                    ${p.selected ? "" : `<button class="btn btn-soft-red btn-sm" type="button" data-sel-sid="${s.id}" data-sel-bv="${esc(p.bvid)}">${ICONS.check} Chọn quay</button>`}
-                  </div>
-                </div>`).join("")}
-            </div>`;
-        }
+      document.getElementById("plan-month-title").textContent = `Tháng ${pad2(data.month)}/${data.year}`;
+      document.querySelectorAll("#pace-pills .cal-pace-btn").forEach((p) => {
+        p.classList.toggle("active", Number(p.dataset.pace) === data.pace);
+      });
 
-        return `
-          <div class="item-card ${isToday ? "today-card" : ""}">
-            <div class="item-top">
-              <div style="display:flex;gap:5px;flex-wrap:wrap;">
-                <span class="badge ${isToday ? "badge-red" : "badge-red-soft"}">${DAY_VI[s.weekday] || ""} · ${esc(s.date)}</span>
-                ${isToday ? '<span class="badge badge-ok">HÔM NAY</span>' : ""}
-              </div>
-              <span class="badge ${badgeCls}">${STATUS_LABEL[s.status] || s.status}</span>
-            </div>
-            <div class="item-title">[${esc(s.topic_code)}] ${esc(s.topic_name)}</div>
-            <div class="item-meta">
-              <span>${esc(s.stage)}</span>
-              ${s.keyword_zh ? `<code>${esc(s.keyword_zh)}</code>` : ""}
-            </div>
-            <div class="item-actions">
-              <button class="btn btn-soft-red btn-sm" data-cycle-id="${s.id}" data-cur="${esc(s.status)}">${ICONS.refresh} Trạng thái</button>
-              ${s.keyword_zh ? `<button class="btn btn-outline btn-sm" data-copy="${esc(s.keyword_zh)}">${ICONS.copy} Copy Trung</button>` : ""}
-              ${(!props.length && !runningJob && s.keyword_zh) ? `<button class="btn btn-primary btn-sm" type="button" data-gen-slot="${s.id}" data-gen-replace="0">${ICONS.spark} Tạo 3 bản dịch</button>` : ""}
-            </div>
-            ${propsHtml}
-          </div>`;
-      }).join("");
-
-      wrap.querySelectorAll("[data-cycle-id]").forEach((b) => {
-        b.addEventListener("click", async () => {
-          const curIdx = STATUS_CYCLE.indexOf(b.dataset.cur);
-          const nextSt = STATUS_CYCLE[(curIdx + 1) % STATUS_CYCLE.length];
-          await api(`/api/tiktok/slot/${b.dataset.cycleId}/status`, { method: "POST", body: JSON.stringify({ status: nextSt }) });
-          haptic("light");
-          toast(STATUS_LABEL[nextSt]);
-          loadTikTokPlan();
-        });
-      });
-      wrap.querySelectorAll("[data-copy]").forEach((b) => {
-        b.addEventListener("click", () => copyText(b.dataset.copy));
-      });
-      wrap.querySelectorAll("[data-gen-slot]").forEach((b) => {
-        b.addEventListener("click", () => startSlotProposals(Number(b.dataset.genSlot), b.dataset.genReplace === "1"));
-      });
-      wrap.querySelectorAll("[data-read-sk]").forEach((b) => {
-        b.addEventListener("click", () => openProposalReader(b.dataset.readSk, b.dataset.readBv, Number(b.dataset.readSid)));
-      });
-      wrap.querySelectorAll("[data-send-sk]").forEach((b) => {
-        b.addEventListener("click", () => sendProposalDocx(b.dataset.sendSk, b.dataset.sendBv, b));
-      });
-      wrap.querySelectorAll("[data-sel-sid]").forEach((b) => {
-        b.addEventListener("click", () => selectProposal(Number(b.dataset.selSid), b.dataset.selBv));
-      });
+      renderMonthCalendarGrid();
+      renderSelectedDaySlots();
+      if (state.tiktokView === "monthlist") renderMonthList();
     } catch (err) {
       document.getElementById("tiktok-slots-list").innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;
     }
   }
 
+  function renderMonthCalendarGrid() {
+    const data = state.monthPlanData;
+    const grid = document.getElementById("cal-cells");
+    if (!data || !grid) return;
+
+    const slotsByDate = {};
+    (data.slots || []).forEach((s) => {
+      if (!slotsByDate[s.date]) slotsByDate[s.date] = [];
+      slotsByDate[s.date].push(s);
+    });
+
+    grid.innerHTML = (data.days || []).map((cell) => {
+      const daySlots = slotsByDate[cell.date] || [];
+      const isSel = cell.date === state.selectedDate;
+      const lun = cell.lunar || {};
+      const topicMini = daySlots.length ? daySlots[0].topic_code : "";
+      const dotsHtml = daySlots.map((s) => `<span class="st-dot ${dotClassForStatus(s.status)}"></span>`).join("");
+
+      return `
+        <button type="button" class="cal-cell ${cell.outside ? "outside" : ""} ${cell.is_today ? "today" : ""} ${isSel ? "selected" : ""}" data-cal-iso="${esc(cell.date)}" data-cal-y="${cell.year}" data-cal-m="${cell.month}">
+          <span class="cal-solar">${cell.day}</span>
+          <span class="cal-lunar ${lun.is_special ? "special" : ""}">${esc(lun.label || "")}</span>
+          <span class="cal-topic-mini">${esc(topicMini)}</span>
+          <span class="dot-row">${dotsHtml}</span>
+        </button>`;
+    }).join("");
+
+    grid.querySelectorAll(".cal-cell").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        haptic("light");
+        const ny = Number(btn.dataset.calY);
+        const nm = Number(btn.dataset.calM);
+        state.selectedDate = btn.dataset.calIso;
+        if (ny !== state.planYear || nm !== state.planMonth) {
+          state.planYear = ny;
+          state.planMonth = nm;
+          loadTikTokPlan();
+        } else {
+          renderMonthCalendarGrid();
+          renderSelectedDaySlots();
+        }
+      });
+    });
+  }
+
+  function renderSelectedDaySlots() {
+    const data = state.monthPlanData;
+    const wrap = document.getElementById("tiktok-slots-list");
+    if (!data || !wrap) return;
+
+    const daySlots = (data.slots || []).filter((s) => s.date === state.selectedDate);
+    if (!daySlots.length) {
+      wrap.innerHTML = `<div class="card">Chưa có khung video cho ngày này.</div>`;
+      return;
+    }
+
+    wrap.innerHTML = daySlots.map((s) => {
+      const isToday = s.date === data.today;
+      const badgeCls = s.status === "published" ? "badge-ok" : (s.status === "filmed" || s.status === "scripted" ? "badge-red-soft" : "badge-muted");
+      const props = s.proposals || [];
+      const runningJob = state.slotJobs[s.id];
+
+      let propsHtml = "";
+      if (runningJob) {
+        propsHtml = `
+          <div class="prop-progress">
+            <span class="spinner"></span>
+            <span>${esc(runningJob.progress || "Đang săn & dịch 3 video Bilibili...")}</span>
+          </div>`;
+      } else if (props.length) {
+        propsHtml = `
+          <div class="prop-box">
+            <div class="prop-box-head">
+              <span>${props.length} bản dịch đề xuất</span>
+              <button class="btn btn-outline btn-sm" type="button" data-gen-slot="${s.id}" data-gen-replace="1" style="padding:4px 8px;font-size:11px;">
+                ${ICONS.refresh} Đổi 3 bản khác
+              </button>
+            </div>
+            ${props.map((p, idx) => `
+              <div class="prop-item ${p.selected ? "prop-selected" : ""}">
+                <div class="prop-item-top">
+                  <div style="display:flex;align-items:center;gap:4px;flex-wrap:wrap;">
+                    <span class="badge ${p.selected ? "badge-ok" : "badge-red-soft"}">${p.selected ? `${ICONS.check} Đã chọn quay` : `Bản ${idx + 1}`}</span>
+                    ${p.from_kho ? `<span class="badge badge-muted">Từ Kho</span>` : ""}
+                  </div>
+                  <span class="card-sub">${Number(p.views || 0) > 0 ? `${Number(p.views).toLocaleString()} view` : esc((p.platform || "").toUpperCase())}${p.duration ? ` · ${esc(p.duration)}` : ""}</span>
+                </div>
+                <div class="prop-title">${esc(p.title_vi)}</div>
+                <div class="item-actions" style="margin-top:6px;">
+                  <button class="btn btn-primary btn-sm" type="button" data-read-sk="${esc(s.slot_key)}" data-read-bv="${esc(p.bvid)}" data-read-sid="${s.id}">${ICONS.doc} Đọc</button>
+                  <button class="btn btn-outline btn-sm" type="button" data-send-sk="${esc(s.slot_key)}" data-send-bv="${esc(p.bvid)}">${ICONS.send} Gửi .docx</button>
+                  ${p.selected ? "" : `<button class="btn btn-soft-red btn-sm" type="button" data-sel-sid="${s.id}" data-sel-bv="${esc(p.bvid)}">${ICONS.check} Chọn quay</button>`}
+                </div>
+              </div>`).join("")}
+          </div>`;
+      }
+
+      return `
+        <div class="item-card ${isToday ? "today-card" : ""}">
+          <div class="item-top">
+            <span class="badge badge-red-soft">${esc(s.stage)} · Slot #${s.slot_index}</span>
+            <span class="badge ${badgeCls}">${STATUS_LABEL[s.status] || s.status}</span>
+          </div>
+          <div class="item-title">[${esc(s.topic_code)}] ${esc(s.topic_name)}</div>
+          <div class="item-meta">
+            ${s.keyword_zh ? `<code>${esc(s.keyword_zh)}</code>` : ""}
+          </div>
+          <div class="item-actions">
+            <button class="btn btn-soft-red btn-sm" type="button" data-cycle-id="${s.id}" data-cur="${esc(s.status)}">${ICONS.refresh} Trạng thái</button>
+            ${s.keyword_zh ? `<button class="btn btn-outline btn-sm" type="button" data-copy="${esc(s.keyword_zh)}">${ICONS.copy} Copy Trung</button>` : ""}
+            ${(!props.length && !runningJob && s.keyword_zh) ? `<button class="btn btn-primary btn-sm" type="button" data-gen-slot="${s.id}" data-gen-replace="0">${ICONS.spark} Tạo 3 bản dịch</button>` : ""}
+          </div>
+          ${propsHtml}
+        </div>`;
+    }).join("");
+
+    wrap.querySelectorAll("[data-cycle-id]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const curIdx = STATUS_CYCLE.indexOf(b.dataset.cur);
+        const nextSt = STATUS_CYCLE[(curIdx + 1) % STATUS_CYCLE.length];
+        await api(`/api/tiktok/slot/${b.dataset.cycleId}/status`, { method: "POST", body: JSON.stringify({ status: nextSt }) });
+        haptic("light");
+        toast(STATUS_LABEL[nextSt]);
+        loadTikTokPlan();
+      });
+    });
+    wrap.querySelectorAll("[data-copy]").forEach((b) => {
+      b.addEventListener("click", () => copyText(b.dataset.copy));
+    });
+    wrap.querySelectorAll("[data-gen-slot]").forEach((b) => {
+      b.addEventListener("click", () => startSlotProposals(Number(b.dataset.genSlot), b.dataset.genReplace === "1"));
+    });
+    wrap.querySelectorAll("[data-read-sk]").forEach((b) => {
+      b.addEventListener("click", () => openProposalReader(b.dataset.readSk, b.dataset.readBv, Number(b.dataset.readSid)));
+    });
+    wrap.querySelectorAll("[data-send-sk]").forEach((b) => {
+      b.addEventListener("click", () => sendProposalDocx(b.dataset.sendSk, b.dataset.sendBv, b));
+    });
+    wrap.querySelectorAll("[data-sel-sid]").forEach((b) => {
+      b.addEventListener("click", () => selectProposal(Number(b.dataset.selSid), b.dataset.selBv));
+    });
+  }
+
+  function renderMonthList() {
+    const data = state.monthPlanData;
+    const box = document.getElementById("tiktok-monthlist-body");
+    if (!data || !box) return;
+
+    const lunarByDate = {};
+    (data.days || []).forEach((d) => { lunarByDate[d.date] = d.lunar; });
+
+    const slots = (data.slots || []).filter((s) => {
+      return state.monthStageFilter === "all" || s.stage === state.monthStageFilter;
+    });
+
+    if (!slots.length) {
+      box.innerHTML = `<div class="card">Không có bài nào trong giai đoạn này.</div>`;
+      return;
+    }
+
+    box.innerHTML = slots.map((s) => {
+      const lun = lunarByDate[s.date];
+      const lunStr = lun ? `${lun.day}/${lun.month} ÂL` : "";
+      const hasSel = (s.proposals || []).some((p) => p.selected);
+      return `
+        <div class="ml-row" data-jump-date="${esc(s.date)}">
+          <div style="min-width:0;flex:1;">
+            <div class="ml-meta">
+              <span class="ml-date">${fmtShortVnDate(s.date)}</span>
+              ${lunStr ? `<span>(${esc(lunStr)})</span>` : ""}
+              <span>· ${DAY_VI[s.weekday] || ""}</span>
+              <span class="badge badge-red-soft" style="padding:1px 6px;font-size:10px;">${esc(s.stage)}</span>
+              ${hasSel ? `<span class="badge badge-ok" style="padding:1px 6px;font-size:10px;">✓ Chọn quay</span>` : ""}
+            </div>
+            <div class="ml-title">[${esc(s.topic_code)}] ${esc(s.topic_name)}</div>
+          </div>
+          <span class="st-dot ${dotClassForStatus(s.status)}" style="width:8px;height:8px;flex-shrink:0;"></span>
+        </div>`;
+    }).join("");
+
+    box.querySelectorAll("[data-jump-date]").forEach((row) => {
+      row.addEventListener("click", () => {
+        haptic("light");
+        state.selectedDate = row.dataset.jumpDate;
+        switchTikTokSubtab("calendar");
+      });
+    });
+  }
+
   async function startSlotProposals(slotId, replace = false) {
     haptic("medium");
+    const naturalVn = getPlanNaturalVn();
     state.slotJobs[slotId] = { jobId: null, progress: "Đang khởi chạy..." };
-    loadTikTokPlan();
+    renderSelectedDaySlots();
     try {
       const resp = await api(`/api/tiktok/slot/${slotId}/proposals/generate`, {
         method: "POST",
-        body: JSON.stringify({ replace }),
+        body: JSON.stringify({ replace, natural_vn: naturalVn }),
       });
       trackSlotProposalJob(slotId, resp.job_id);
     } catch (err) {
       delete state.slotJobs[slotId];
       toast(`Lỗi: ${err.message}`);
-      loadTikTokPlan();
+      renderSelectedDaySlots();
     }
   }
 
   function trackSlotProposalJob(slotId, jobId) {
     state.slotJobs[slotId] = { jobId, progress: "Đang săn Top 3 video Bilibili..." };
-    loadTikTokPlan();
+    renderSelectedDaySlots();
     pollJob(jobId, (job) => {
       if (job.status === "queued" || job.status === "running") {
         state.slotJobs[slotId] = { jobId, progress: job.progress || "Đang dịch 3 bản..." };
-        loadTikTokPlan();
+        renderSelectedDaySlots();
       } else if (job.status === "done") {
         delete state.slotJobs[slotId];
+        state.channelVideosCache = {};
         haptic("medium");
-        toast("Đã tạo xong 3 bản dịch đề xuất!");
+        toast("Đã tạo xong 3 bản dịch & lưu vào Kho!");
+        loadStatus();
         loadTikTokPlan();
       } else {
         delete state.slotJobs[slotId];
@@ -983,11 +1162,23 @@
     const btn = document.getElementById("btn-prepare-today");
     btn.disabled = true;
     try {
-      const resp = await api("/api/tiktok/proposals/prepare-today", { method: "POST" });
+      const naturalVn = getPlanNaturalVn();
+      const resp = await api("/api/tiktok/proposals/prepare-today", {
+        method: "POST",
+        body: JSON.stringify({ natural_vn: naturalVn }),
+      });
+      if (state.todayIso) {
+        const [ty, tm] = state.todayIso.split("-").map(Number);
+        state.planYear = ty;
+        state.planMonth = tm;
+        state.selectedDate = state.todayIso;
+      }
       if (!resp.started_count) {
         toast("Các video Hôm nay đã có sẵn 3 bản dịch!");
+        loadTikTokPlan();
       } else {
         toast(`Đang tạo sẵn 3 bản dịch cho ${resp.started_count} slot Hôm nay...`);
+        await loadTikTokPlan();
         (resp.jobs || []).forEach((j) => trackSlotProposalJob(j.slot_id, j.job_id));
       }
     } catch (err) {
@@ -1000,8 +1191,9 @@
   async function selectProposal(slotId, bvid) {
     try {
       await api(`/api/tiktok/slot/${slotId}/proposals/${encodeURIComponent(bvid)}/select`, { method: "POST" });
+      state.channelVideosCache = {};
       haptic("medium");
-      toast("Đã chọn bài viết này để quay!");
+      toast("Đã chọn bài này để quay & đồng bộ Kho!");
       closeReaderModal();
       loadTikTokPlan();
     } catch (err) {
@@ -1046,11 +1238,10 @@
       bodyEl.innerHTML = `
         <div class="item-meta" style="margin-top:0;">
           <span>${esc(p.author || "Bilibili")}</span>
-          <span>${Number(p.views || 0).toLocaleString()} view</span>
+          ${Number(p.views || 0) > 0 ? `<span>${Number(p.views).toLocaleString()} view</span>` : ""}
           ${p.duration ? `<span>${esc(p.duration)}</span>` : ""}
-          ${p.url ? `<a href="${esc(p.url)}" target="_blank" style="color:var(--red);font-weight:700;">Mở Bilibili</a>` : ""}
+          ${p.url ? `<a href="${esc(p.url)}" target="_blank" style="color:var(--red);font-weight:700;">Link gốc</a>` : ""}
         </div>
-        ${p.summary_vi ? `<div class="reader-summary-box"><b>Tóm tắt nội dung</b>${esc(p.summary_vi)}</div>` : ""}
         <div class="reader-article">${esc(cleanArticle)}</div>`;
       footEl.innerHTML = `
         <button class="btn btn-outline btn-sm" id="btn-reader-copy" type="button">${ICONS.copy} Copy bài</button>
@@ -1065,16 +1256,56 @@
     }
   }
 
-  document.getElementById("btn-week-prev").addEventListener("click", () => { state.weekOffset--; loadTikTokPlan(); });
-  document.getElementById("btn-week-now").addEventListener("click", () => { state.weekOffset = 0; loadTikTokPlan(); });
-  document.getElementById("btn-week-next").addEventListener("click", () => { state.weekOffset++; loadTikTokPlan(); });
+  document.getElementById("btn-month-prev").addEventListener("click", () => {
+    haptic("light");
+    if (!state.planYear || !state.planMonth) return;
+    state.planMonth--;
+    if (state.planMonth < 1) { state.planMonth = 12; state.planYear--; }
+    state.selectedDate = `${state.planYear}-${pad2(state.planMonth)}-01`;
+    loadTikTokPlan();
+  });
+  document.getElementById("btn-month-now").addEventListener("click", () => {
+    haptic("light");
+    state.planYear = 0;
+    state.planMonth = 0;
+    state.selectedDate = state.todayIso || "";
+    loadTikTokPlan();
+  });
+  document.getElementById("btn-month-next").addEventListener("click", () => {
+    haptic("light");
+    if (!state.planYear || !state.planMonth) return;
+    state.planMonth++;
+    if (state.planMonth > 12) { state.planMonth = 1; state.planYear++; }
+    state.selectedDate = `${state.planYear}-${pad2(state.planMonth)}-01`;
+    loadTikTokPlan();
+  });
 
-  document.querySelectorAll("#pace-pills .pill").forEach((p) => {
+  document.querySelectorAll("#pace-pills .cal-pace-btn").forEach((p) => {
     p.addEventListener("click", async () => {
       const pace = Number(p.dataset.pace);
-      await api("/api/tiktok/pace", { method: "POST", body: JSON.stringify({ videos_per_day: pace, rebuild_next_week: true }) });
-      toast(`${pace} video/ngày`);
+      haptic("light");
+      await api("/api/tiktok/pace", {
+        method: "POST",
+        body: JSON.stringify({
+          videos_per_day: pace,
+          rebuild_next_week: true,
+          year: state.planYear || 0,
+          month: state.planMonth || 0,
+        }),
+      });
+      toast(`${pace} bài/ngày`);
       loadTikTokPlan();
+    });
+  });
+
+  document.querySelectorAll("#month-stage-filters [data-stage]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      haptic("light");
+      state.monthStageFilter = btn.dataset.stage || "all";
+      document.querySelectorAll("#month-stage-filters [data-stage]").forEach((x) => {
+        x.classList.toggle("active", x === btn);
+      });
+      renderMonthList();
     });
   });
 
@@ -1291,11 +1522,8 @@
 
   document.querySelectorAll("#tab-tiktok .subtab").forEach((b) => {
     b.addEventListener("click", () => {
-      document.querySelectorAll("#tab-tiktok .subtab").forEach((x) => x.classList.toggle("active", x === b));
-      const isSlots = b.dataset.subtab === "slots";
-      document.getElementById("tiktok-slots-list").classList.toggle("hidden", !isSlots);
-      document.getElementById("tiktok-topics-wrap").classList.toggle("hidden", isSlots);
-      if (!isSlots) loadTopics();
+      haptic("light");
+      switchTikTokSubtab(b.dataset.subtab || "calendar");
     });
   });
 
@@ -1307,9 +1535,63 @@
       const isCh = state.libMode === "channels";
       document.getElementById("channels-list").classList.toggle("hidden", !isCh);
       document.getElementById("channels-filter-bar").classList.toggle("hidden", !isCh);
+      document.getElementById("history-source-bar").classList.toggle("hidden", isCh);
       document.getElementById("history-list").classList.toggle("hidden", isCh);
       loadLibraryView();
     });
+  });
+
+  document.querySelectorAll("#history-source-bar [data-hist-src]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      haptic("light");
+      state.historySourceFilter = btn.dataset.histSrc || "";
+      document.querySelectorAll("#history-source-bar [data-hist-src]").forEach((x) => {
+        x.classList.toggle("active", x === btn);
+      });
+      loadHistory();
+    });
+  });
+
+  // --- Attach Kho Article to Calendar Date Modal ---
+  function openAttachModal(cacheKey, titleVi) {
+    state.attachTarget = { cacheKey, titleVi };
+    document.getElementById("attach-article-title").textContent = titleVi || cacheKey;
+    const dateInp = document.getElementById("attach-date-input");
+    dateInp.value = state.selectedDate || state.todayIso || new Date().toISOString().slice(0, 10);
+    document.getElementById("attach-modal").classList.remove("hidden");
+  }
+
+  function closeAttachModal() {
+    document.getElementById("attach-modal").classList.add("hidden");
+    state.attachTarget = null;
+  }
+
+  document.getElementById("btn-attach-close").addEventListener("click", closeAttachModal);
+  document.getElementById("btn-attach-cancel").addEventListener("click", closeAttachModal);
+  document.getElementById("attach-modal").addEventListener("click", (e) => {
+    if (e.target && e.target.id === "attach-modal") closeAttachModal();
+  });
+  document.getElementById("btn-attach-confirm").addEventListener("click", async () => {
+    if (!state.attachTarget) return;
+    const dt = (document.getElementById("attach-date-input").value || "").trim();
+    if (!dt) { toast("Hãy chọn ngày trên lịch."); return; }
+    const btn = document.getElementById("btn-attach-confirm");
+    btn.disabled = true;
+    try {
+      const resp = await api("/api/tiktok/slot/attach-article", {
+        method: "POST",
+        body: JSON.stringify({ cache_key: state.attachTarget.cacheKey, scheduled_date: dt, slot_index: 1, auto_select: true }),
+      });
+      state.channelVideosCache = {};
+      haptic("medium");
+      closeAttachModal();
+      toast(`Đã gắn vào lịch ngày ${fmtShortVnDate(resp.scheduled_date)}!`);
+      loadLibraryView();
+    } catch (err) {
+      toast(`Lỗi: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   document.querySelectorAll("#channels-filter-bar [data-ch-tab-filter]").forEach((btn) => {
@@ -1370,8 +1652,17 @@
         <div class="reader-article">${esc(cleanArticle)}</div>`;
       footEl.innerHTML = `
         <button class="btn btn-outline btn-sm" id="btn-reader-copy" type="button">${ICONS.copy} Copy bài</button>
+        <button class="btn btn-soft-red btn-sm" id="btn-reader-attach" type="button">${ICONS.plus} ${a.scheduled_date ? `Lịch ${fmtShortVnDate(a.scheduled_date)}` : "Gắn lịch"}</button>
         <button class="btn btn-primary btn-sm" id="btn-reader-resend" type="button">${ICONS.send} Gửi Telegram</button>`;
       document.getElementById("btn-reader-copy").onclick = () => copyText(`${a.title_vi}\n\n${cleanArticle}`);
+      document.getElementById("btn-reader-attach").onclick = () => {
+        closeReaderModal();
+        if (a.scheduled_date) {
+          jumpToCalendarDate(a.scheduled_date);
+        } else {
+          openAttachModal(cacheKey, a.title_vi || cacheKey);
+        }
+      };
       const sendB = document.getElementById("btn-reader-resend");
       sendB.onclick = () => resendToTelegram(cacheKey, sendB);
     } catch (err) {
@@ -1641,6 +1932,7 @@
           <div class="kw-zh" style="font-size:13.2px;">${esc(v.title_vi)}</div>
           <div class="ch-vid-meta">
             ${v.is_translated ? `<span class="kw-tag kw-tag-src">✓ Đã dịch</span>` : ""}
+            ${v.scheduled_date ? `<button class="kho-slot-pill ${v.selected_for_slot ? "selected-slot" : ""}" type="button" data-ch-jump-cal="${esc(v.scheduled_date)}" style="padding:1px 6px;font-size:10px;">${v.selected_for_slot ? "✓ Chọn quay" : "Xây kênh"} · ${fmtShortVnDate(v.scheduled_date)}</button>` : ""}
             ${v.views > 0 ? `<span class="ch-meta-item">${ICONS.eye} ${formatViews(v.views)}</span>` : ""}
             ${v.comments > 0 ? `<span class="ch-meta-item">${ICONS.chat} ${formatViews(v.comments)}</span>` : ""}
             ${v.duration ? `<span class="ch-meta-item">${ICONS.clock} ${esc(v.duration)}</span>` : ""}
@@ -1651,6 +1943,7 @@
         <div class="kw-btns">
           ${v.is_translated ? `
             <button class="btn btn-primary btn-sm" type="button" data-ch-read="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.doc} Đọc</button>
+            <button class="btn btn-soft-red btn-sm" type="button" data-ch-attach="${esc(v.cache_key)}" data-ch-title="${esc(v.title_vi)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.plus} Lịch</button>
             <button class="btn btn-outline btn-sm" type="button" data-ch-resend="${esc(v.cache_key)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.send} Tele</button>
           ` : `
             ${v.url ? `<button class="btn btn-primary btn-sm" type="button" data-ch-trans-url="${esc(v.url)}" style="padding:5px 8px;font-size:11.5px;">${ICONS.play} Dịch</button>` : ""}
@@ -1694,6 +1987,12 @@
     });
     rootEl.querySelectorAll("[data-ch-read]").forEach((b) => {
       b.addEventListener("click", () => openSavedArticleReader(b.dataset.chRead));
+    });
+    rootEl.querySelectorAll("[data-ch-attach]").forEach((b) => {
+      b.addEventListener("click", () => openAttachModal(b.dataset.chAttach, b.dataset.chTitle));
+    });
+    rootEl.querySelectorAll("[data-ch-jump-cal]").forEach((b) => {
+      b.addEventListener("click", () => jumpToCalendarDate(b.dataset.chJumpCal));
     });
     rootEl.querySelectorAll("[data-ch-resend]").forEach((b) => {
       b.addEventListener("click", () => resendToTelegram(b.dataset.chResend, b));
@@ -1867,16 +2166,32 @@
   async function loadHistory() {
     const q = document.getElementById("history-search").value.trim();
     const plat = document.getElementById("history-platform").value;
+    const src = state.historySourceFilter || "";
     try {
-      const data = await api(`/api/history?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(plat)}`);
+      const data = await api(`/api/history?q=${encodeURIComponent(q)}&platform=${encodeURIComponent(plat)}&source=${encodeURIComponent(src)}`);
+      const bAll = document.querySelector('#history-source-bar [data-hist-src=""]');
+      const bXk = document.querySelector('#history-source-bar [data-hist-src="xay_kenh"]');
+      const bSel = document.querySelector('#history-source-bar [data-hist-src="selected"]');
+      if (bAll) bAll.textContent = `Tất cả (${data.total_all ?? data.total})`;
+      if (bXk) bXk.textContent = `Từ Xây kênh (${data.xay_kenh_count ?? 0})`;
+      if (bSel) bSel.textContent = `Đã chọn quay (${data.selected_count ?? 0})`;
+
       const list = document.getElementById("history-list");
-      list.innerHTML = data.items.map((it) => `
+      list.innerHTML = (data.items || []).map((it) => {
+        let slotBadge = "";
+        if (it.scheduled_date) {
+          const dLabel = fmtShortVnDate(it.scheduled_date);
+          const tc = it.topic_code ? ` · ${esc(it.topic_code)}` : "";
+          slotBadge = `<button class="kho-slot-pill ${it.selected_for_slot ? "selected-slot" : ""}" type="button" data-jump-cal="${esc(it.scheduled_date)}">${it.selected_for_slot ? "✓ Chọn quay" : "Xây kênh"} · ${dLabel}${tc}</button>`;
+        }
+        return `
         <div class="item-card">
           <div class="item-top">
             <div class="item-title">${esc(it.title_vi)}</div>
             <span class="badge badge-red-soft">${esc(it.platform.toUpperCase())}</span>
           </div>
           <div class="item-meta">
+            ${slotBadge}
             ${it.channel_name ? `<span style="font-weight:600;color:var(--text);">${esc(it.channel_name)}</span>` : ""}
             <code>${esc(it.video_id)}</code>
             <span>${esc(it.updated_at)}</span>
@@ -1884,14 +2199,22 @@
           <div class="item-actions">
             <button class="btn btn-primary btn-sm" type="button" data-read-key="${esc(it.cache_key)}">${ICONS.doc} Đọc bài</button>
             <button class="btn btn-outline btn-sm" type="button" data-resend-key="${esc(it.cache_key)}">${ICONS.send} Gửi Telegram</button>
-            ${it.download_url ? `<a class="btn btn-soft-red btn-sm" href="${it.download_url}" target="_blank">${ICONS.download} .docx</a>` : ""}
+            <button class="btn btn-soft-red btn-sm" type="button" data-attach-key="${esc(it.cache_key)}" data-attach-title="${esc(it.title_vi)}">${ICONS.plus} Lịch</button>
+            ${it.download_url ? `<a class="btn btn-outline btn-sm" href="${it.download_url}" target="_blank">${ICONS.download} .docx</a>` : ""}
           </div>
-        </div>`).join("") || `<div class="card">Chưa có video nào.</div>`;
+        </div>`;
+      }).join("") || `<div class="card">Chưa có video nào.</div>`;
       list.querySelectorAll("[data-read-key]").forEach((b) => {
         b.addEventListener("click", () => openSavedArticleReader(b.dataset.readKey));
       });
       list.querySelectorAll("[data-resend-key]").forEach((b) => {
         b.addEventListener("click", () => resendToTelegram(b.dataset.resendKey, b));
+      });
+      list.querySelectorAll("[data-attach-key]").forEach((b) => {
+        b.addEventListener("click", () => openAttachModal(b.dataset.attachKey, b.dataset.attachTitle));
+      });
+      list.querySelectorAll("[data-jump-cal]").forEach((b) => {
+        b.addEventListener("click", () => jumpToCalendarDate(b.dataset.jumpCal));
       });
     } catch (err) {
       document.getElementById("history-list").innerHTML = `<div class="card">Lỗi: ${esc(err.message)}</div>`;

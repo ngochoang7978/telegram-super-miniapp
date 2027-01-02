@@ -174,6 +174,7 @@ def generate_three_proposals_for_slot(
     exclude_bvids: Optional[Set[str]] = None,
     progress_cb: Optional[Callable[[str], None]] = None,
     target_count: int = 3,
+    natural_vn: bool = True,
 ) -> List[Dict[str, Any]]:
     """Search Top Bilibili videos and translate 3 full articles (+ .docx) with resilient fallback."""
     if progress_cb:
@@ -197,18 +198,22 @@ def generate_three_proposals_for_slot(
         if progress_cb:
             progress_cb(f"Đang dịch bản {idx_now}/{target_count}: {cand['title_zh'][:42]}...")
         try:
-            out = run_pipeline(cand["url"], cfg, force=True, clean_vi=False)
+            out = run_pipeline(cand["url"], cfg, force=True, clean_vi=False, natural_vn=natural_vn)
             if not out.content_md:
                 raise RuntimeError("Không trích xuất được nội dung bài dịch.")
             proposals.append({
                 "bvid": cand["bvid"],
+                "cache_key": out.cache_key or cand["bvid"],
+                "platform": out.platform or "bilibili",
                 "url": cand["url"],
-                "author": cand["author"],
+                "author": out.author or cand["author"],
+                "channel_id": out.channel_id or "",
+                "channel_url": out.channel_url or "",
                 "views": cand["views"],
                 "duration": cand["duration"],
                 "title_zh": cand["title_zh"],
                 "title_vi": out.title_vi or cand["title_zh"],
-                "summary_vi": out.summary_vi or "",
+                "summary_vi": "",
                 "content_md": out.content_md,
                 "docx_folder": out.docx_path.parent.name if out.docx_path else cand["bvid"],
                 "docx_filename": out.docx_path.name if out.docx_path else "",

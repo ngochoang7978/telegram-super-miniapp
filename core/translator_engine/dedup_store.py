@@ -253,7 +253,7 @@ def _push_dedup_snapshot_sync(settings: Settings) -> bool:
         for k, v in _MEM_INDEX.items():
             if not isinstance(v, dict):
                 continue
-            compact_index[k] = {
+            compact_entry: Dict[str, Any] = {
                 "platform": str(v.get("platform") or ""),
                 "video_id": str(v.get("video_id") or ""),
                 "resolved_url": str(v.get("resolved_url") or ""),
@@ -265,6 +265,15 @@ def _push_dedup_snapshot_sync(settings: Settings) -> bool:
                 "updated_at": str(v.get("updated_at") or ""),
                 "has_article": bool(v.get("has_article")),
             }
+            if v.get("slot_key"):
+                compact_entry["slot_key"] = str(v.get("slot_key") or "")[:32]
+                compact_entry["scheduled_date"] = str(v.get("scheduled_date") or "")[:16]
+                compact_entry["topic_code"] = str(v.get("topic_code") or "")[:16]
+                compact_entry["topic_name"] = str(v.get("topic_name") or "")[:120]
+                compact_entry["selected_for_slot"] = bool(v.get("selected_for_slot"))
+            if v.get("source"):
+                compact_entry["source"] = str(v.get("source") or "")[:24]
+            compact_index[k] = compact_entry
         compact_aliases = dict(_MEM_ALIASES)
 
     body = json.dumps(
@@ -668,7 +677,8 @@ def record_processed_video(
         )
 
     with _LOCK:
-        _MEM_INDEX[routed.cache_key] = {
+        prev_rec = _MEM_INDEX.get(routed.cache_key) if isinstance(_MEM_INDEX.get(routed.cache_key), dict) else {}
+        new_rec: Dict[str, Any] = {
             "platform": routed.platform,
             "video_id": routed.video_id,
             "resolved_url": routed.resolved_url,
@@ -681,6 +691,11 @@ def record_processed_video(
             "updated_at": now_s,
             "has_article": has_art,
         }
+        # Preserve existing Xây kênh slot linkage if re-translated
+        for lk in ("source", "slot_key", "scheduled_date", "topic_code", "topic_name", "selected_for_slot"):
+            if prev_rec.get(lk) not in (None, ""):
+                new_rec[lk] = prev_rec[lk]
+        _MEM_INDEX[routed.cache_key] = new_rec
         _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
     _register_aliases_for_key(raw_text, routed.resolved_url, routed.cache_key, settings, sync_cloud=False)
     if ch_name or ch_id or ch_url:
@@ -717,6 +732,206 @@ def record_processed_video(
             settings,
         )
     _schedule_cloud_sync(settings)
+
+
+def link_video_to_slot(
+    settings: Settings,
+    cache_key: str,
+    slot_key: str,
+    scheduled_date: str,
+    topic_code: str = "",
+    topic_name: str = "",
+    selected_for_slot: bool = False,
+    source: str = "xay_kenh",
+    sync_cloud: bool = True,
+) -> bool:
+    """Attach Xây kênh calendar slot metadata to a translated video in Kho."""
+    _ensure_mem_loaded(settings)
+    changed = False
+    with _LOCK:
+        entry = _MEM_INDEX.get(cache_key)
+        if not isinstance(entry, dict):
+            return False
+        updates = {
+            "source": str(entry.get("source") or source),
+            "slot_key": str(slot_key or ""),
+            "scheduled_date": str(scheduled_date or ""),
+            "topic_code": str(topic_code or ""),
+            "topic_name": str(topic_name or "")[:120],
+            "selected_for_slot": bool(selected_for_slot),
+        }
+        for k, v in updates.items():
+            if entry.get(k) != v:
+                entry[k] = v
+                changed = True
+        if changed:
+            _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
+    if changed and sync_cloud:
+        _schedule_cloud_sync(settings)
+    return changed
+
+
+def sync_slot_selection_to_kho(
+    settings: Settings,
+    slot_key: str,
+    chosen_id: str,
+    scheduled_date: str = "",
+    topic_code: str = "",
+    topic_name: str = "",
+) -> bool:
+    """Mark the selected proposal as 'selected_for_slot=True' in Kho and clear others on the same slot."""
+    _ensure_mem_loaded(settings)
+    changed = False
+    with _LOCK:
+        for ck, entry in _MEM_INDEX.items():
+            if not isinstance(entry, dict):
+                continue
+            is_chosen = (ck == chosen_id or str(entry.get("video_id") or "") == chosen_id)
+            if is_chosen:
+                if (
+                    entry.get("slot_key") != slot_key
+                    or not entry.get("selected_for_slot")
+                    or (scheduled_date and entry.get("scheduled_date") != scheduled_date)
+                ):
+                    entry["slot_key"] = slot_key
+                    if scheduled_date:
+                        entry["scheduled_date"] = scheduled_date
+                    if topic_code:
+                        entry["topic_code"] = topic_code
+                    if topic_name:
+                        entry["topic_name"] = topic_name[:120]
+                    if not entry.get("source"):
+                        entry["source"] = "xay_kenh"
+                    entry["selected_for_slot"] = True
+                    changed = True
+            elif entry.get("slot_key") == slot_key and entry.get("selected_for_slot"):
+                entry["selected_for_slot"] = False
+                changed = True
+        if changed:
+            _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
+    if changed:
+        _schedule_cloud_sync(settings)
+    return changed
+
+
+def upsert_proposal_into_kho(
+    settings: Settings,
+    proposal: Dict[str, Any],
+    slot_key: str,
+    scheduled_date: str,
+    topic_code: str = "",
+    topic_name: str = "",
+    sync_cloud: bool = True,
+) -> Optional[str]:
+    """Ensure a Xây kênh proposal exists in Kho (dedup_registry + articles + channels_registry) with slot metadata."""
+    _ensure_mem_loaded(settings)
+    bvid = str(proposal.get("bvid") or "").strip()
+    cache_key = str(proposal.get("cache_key") or bvid).strip()
+    if not cache_key:
+        return None
+    plat = str(proposal.get("platform") or ("bilibili" if cache_key.startswith("BV") else "bilibili")).strip().lower()
+    vid = str(proposal.get("video_id") or bvid or cache_key).strip()
+    url = str(proposal.get("url") or (f"https://www.bilibili.com/video/{vid}" if plat == "bilibili" else "")).strip()
+    title_zh = str(proposal.get("title_zh") or proposal.get("title") or proposal.get("title_vi") or vid).strip()
+    title_vi = str(proposal.get("title_vi") or title_zh).strip()
+    content_md = str(proposal.get("content_md") or "").strip()
+    ch_name = str(proposal.get("author") or "").strip()
+    if ch_name.lower() in ("", "không rõ", "unknown", "none"):
+        ch_name = ""
+    ch_id = str(proposal.get("channel_id") or "").strip()
+    ch_url = str(proposal.get("channel_url") or "").strip()
+    if ch_name and has_chinese_chars(ch_name):
+        ch_name = resolve_bilingual_channel_name(settings, plat, ch_id, ch_name, ch_url)
+
+    now_s = str(proposal.get("updated_at") or _now_str(settings.timezone_offset_hours))
+    selected = bool(proposal.get("selected"))
+    changed = False
+    need_article_save = False
+
+    with _LOCK:
+        cur = _MEM_INDEX.get(cache_key)
+        if not isinstance(cur, dict):
+            _MEM_INDEX[cache_key] = {
+                "platform": plat,
+                "video_id": vid,
+                "resolved_url": url,
+                "title": title_zh,
+                "title_vi": title_vi,
+                "channel_id": ch_id,
+                "channel_name": ch_name,
+                "channel_url": ch_url,
+                "docx_path": "",
+                "updated_at": now_s,
+                "has_article": bool(content_md),
+                "source": "xay_kenh",
+                "slot_key": slot_key,
+                "scheduled_date": scheduled_date,
+                "topic_code": topic_code,
+                "topic_name": topic_name[:120],
+                "selected_for_slot": selected,
+            }
+            changed = True
+            need_article_save = bool(content_md)
+        else:
+            updates = {
+                "slot_key": slot_key,
+                "scheduled_date": scheduled_date,
+                "topic_code": topic_code or str(cur.get("topic_code") or ""),
+                "topic_name": (topic_name or str(cur.get("topic_name") or ""))[:120],
+                "selected_for_slot": selected,
+            }
+            if not cur.get("source"):
+                updates["source"] = "xay_kenh"
+            if ch_name and not cur.get("channel_name"):
+                updates["channel_name"] = ch_name
+            if content_md and not cur.get("has_article"):
+                updates["has_article"] = True
+                need_article_save = True
+            for k, v in updates.items():
+                if cur.get(k) != v:
+                    cur[k] = v
+                    changed = True
+        if changed:
+            _write_disk_json(_cache_index_path(settings), _MEM_INDEX)
+
+    if url:
+        _register_aliases_for_key(url, url, cache_key, settings, sync_cloud=False)
+    if ch_name or ch_id or ch_url:
+        _upsert_channel_record(
+            settings=settings,
+            platform=plat,
+            channel_id=ch_id,
+            channel_name=ch_name or ch_id,
+            channel_url=ch_url,
+            total_videos_scanned=0,
+            now_s=now_s,
+        )
+    if need_article_save and content_md:
+        save_article_content(
+            cache_key,
+            {
+                "cache_key": cache_key,
+                "platform": plat,
+                "video_id": vid,
+                "url": url,
+                "author": ch_name,
+                "channel_id": ch_id,
+                "channel_url": ch_url,
+                "views": int(proposal.get("views") or 0),
+                "likes": 0,
+                "comments": 0,
+                "duration_sec": 0,
+                "title": title_zh,
+                "title_vi": title_vi,
+                "summary_vi": "",
+                "content_md": content_md,
+                "updated_at": now_s,
+            },
+            settings,
+        )
+    if changed and sync_cloud:
+        _schedule_cloud_sync(settings)
+    return cache_key
 
 
 # ---------------------------------------------------------------------------
@@ -1219,6 +1434,10 @@ def get_channel_full_videos(
                 "updated_at": str(entry.get("updated_at") or ""),
                 "has_file": exists,
                 "download_url": f"/api/files/{dp.parent.name}/{dp.name}" if exists and dp else "",
+                "slot_key": str(entry.get("slot_key") or ""),
+                "scheduled_date": str(entry.get("scheduled_date") or ""),
+                "topic_code": str(entry.get("topic_code") or ""),
+                "selected_for_slot": bool(entry.get("selected_for_slot")),
             }
             trans_by_pvid[(p, vid)] = rec_obj
 
@@ -1262,6 +1481,10 @@ def get_channel_full_videos(
             "cache_key": tr["cache_key"] if tr else "",
             "updated_at": tr["updated_at"] if tr else "",
             "download_url": tr["download_url"] if tr else "",
+            "slot_key": tr["slot_key"] if tr else "",
+            "scheduled_date": tr["scheduled_date"] if tr else "",
+            "topic_code": tr["topic_code"] if tr else "",
+            "selected_for_slot": tr["selected_for_slot"] if tr else False,
             "scan_order": int(sv.get("scan_order", idx)),
         })
 
@@ -1290,6 +1513,10 @@ def get_channel_full_videos(
             "cache_key": tr["cache_key"],
             "updated_at": tr["updated_at"],
             "download_url": tr["download_url"],
+            "slot_key": tr["slot_key"],
+            "scheduled_date": tr["scheduled_date"],
+            "topic_code": tr["topic_code"],
+            "selected_for_slot": tr["selected_for_slot"],
             "scan_order": 999999,
         })
 

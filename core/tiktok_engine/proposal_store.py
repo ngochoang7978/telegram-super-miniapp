@@ -13,7 +13,14 @@ import httpx
 
 from core.config import Settings
 from core.translator_engine.browser_collector import BilibiliVideoData
+from core.translator_engine.dedup_store import (
+    _gh_put_file,
+    _schedule_cloud_sync as _schedule_dedup_cloud_sync,
+    sync_slot_selection_to_kho,
+    upsert_proposal_into_kho,
+)
 from core.translator_engine.docx_builder import build_complete_video_docx, sanitize_docx_filename
+from core.translator_engine.transcribe_translate import merge_translation_into_continuous_prose
 
 _CLOUD_FILE = "slot_proposals.json"
 _LOCK = threading.RLock()
@@ -127,34 +134,15 @@ def _push_cloud_sync(cfg: Settings) -> bool:
         )[:60]
         snapshot = {k: v for k, v in items}
 
-    body = json.dumps({"version": 1, "slots": snapshot}, ensure_ascii=False, separators=(",", ":"))
-    b64 = base64.b64encode(body.encode("utf-8")).decode("ascii")
-    url = f"https://api.github.com/repos/{repo}/contents/{_CLOUD_FILE}"
-
-    for attempt in range(2):
-        try:
-            with httpx.Client(headers=_gh_headers(token), timeout=25.0) as c:
-                sha = None
-                gr = c.get(url)
-                if gr.status_code == 200:
-                    sha = gr.json().get("sha")
-                payload: Dict[str, Any] = {
-                    "message": f"Sync slot proposals ({len(snapshot)} slots)",
-                    "content": b64,
-                }
-                if sha:
-                    payload["sha"] = sha
-                pr = c.put(url, json=payload)
-                if pr.status_code in (200, 201):
-                    return True
-                if pr.status_code == 409 and attempt == 0:
-                    continue
-                print(f"[ProposalStore] Cloud sync failed: {pr.status_code} {pr.text[:200]}")
-                return False
-        except Exception as exc:
-            print(f"[ProposalStore] Cloud sync error: {exc}")
-            return False
-    return False
+    body = json.dumps({"version": 1, "slots": snapshot}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _gh_put_file(
+        token=token,
+        repo=repo,
+        cloud_path=_CLOUD_FILE,
+        raw_bytes=body,
+        message=f"Sync slot proposals ({len(snapshot)} slots)",
+        timeout=25.0,
+    )
 
 
 def _schedule_cloud_sync(cfg: Settings) -> None:
@@ -195,15 +183,18 @@ def get_slot_proposals_summary(cfg: Settings, slot_key: str) -> List[Dict[str, A
             return []
         out: List[Dict[str, Any]] = []
         for p in rec.get("proposals") or []:
+            bv = str(p.get("bvid") or "")
             out.append({
-                "bvid": str(p.get("bvid") or ""),
+                "bvid": bv,
+                "cache_key": str(p.get("cache_key") or bv),
+                "platform": str(p.get("platform") or ("bilibili" if bv.startswith("BV") else "bilibili")).lower(),
                 "url": str(p.get("url") or ""),
                 "author": str(p.get("author") or ""),
                 "views": int(p.get("views") or 0),
                 "duration": str(p.get("duration") or ""),
                 "title_vi": str(p.get("title_vi") or p.get("title_zh") or ""),
-                "summary_vi": str(p.get("summary_vi") or ""),
                 "selected": bool(p.get("selected")),
+                "from_kho": bool(p.get("from_kho")),
                 "has_content": bool(p.get("content_md")),
             })
         return out
@@ -234,32 +225,57 @@ def save_slot_proposals(
     topic_code: str,
     keyword_zh: str,
     proposals: List[Dict[str, Any]],
+    topic_name: str = "",
 ) -> None:
     _ensure_loaded(cfg)
+    sched_date = slot_key.split("_", 1)[0] if "_" in slot_key else ""
     with _LOCK:
         prev = _MEM_SLOTS.get(slot_key) or {}
         seen = list(dict.fromkeys([str(x) for x in (prev.get("seen_bvids") or [])] + [str(p.get("bvid") or "") for p in proposals if p.get("bvid")]))
         _MEM_SLOTS[slot_key] = {
             "slot_key": slot_key,
             "topic_code": topic_code,
+            "topic_name": topic_name,
             "keyword_zh": keyword_zh,
             "updated_at": _now_iso(cfg.timezone_offset_hours),
             "seen_bvids": seen[-30:],
             "proposals": proposals,
         }
         _save_local(cfg, _MEM_SLOTS)
+    # Link every proposal bidirectionally to Kho (dedup_registry + articles + channels)
+    for p in proposals:
+        upsert_proposal_into_kho(
+            cfg,
+            p,
+            slot_key=slot_key,
+            scheduled_date=sched_date,
+            topic_code=topic_code,
+            topic_name=topic_name,
+            sync_cloud=False,
+        )
+    _schedule_dedup_cloud_sync(cfg)
     _schedule_cloud_sync(cfg)
 
 
-def select_slot_proposal(cfg: Settings, slot_key: str, bvid: str) -> Optional[Dict[str, Any]]:
+def select_slot_proposal(
+    cfg: Settings,
+    slot_key: str,
+    bvid: str,
+    topic_code: str = "",
+    topic_name: str = "",
+) -> Optional[Dict[str, Any]]:
     _ensure_loaded(cfg)
     chosen: Optional[Dict[str, Any]] = None
+    rec_tc = topic_code
+    rec_tn = topic_name
     with _LOCK:
         rec = _MEM_SLOTS.get(slot_key)
         if not rec:
             return None
+        rec_tc = rec_tc or str(rec.get("topic_code") or "")
+        rec_tn = rec_tn or str(rec.get("topic_name") or "")
         for p in rec.get("proposals") or []:
-            is_match = str(p.get("bvid")) == bvid
+            is_match = str(p.get("bvid")) == bvid or str(p.get("cache_key") or "") == bvid
             p["selected"] = is_match
             if is_match:
                 chosen = dict(p)
@@ -267,8 +283,119 @@ def select_slot_proposal(cfg: Settings, slot_key: str, bvid: str) -> Optional[Di
             rec["updated_at"] = _now_iso(cfg.timezone_offset_hours)
             _save_local(cfg, _MEM_SLOTS)
     if chosen is not None:
+        sched_date = slot_key.split("_", 1)[0] if "_" in slot_key else ""
+        chosen_ck = str(chosen.get("cache_key") or chosen.get("bvid") or bvid)
+        sync_slot_selection_to_kho(
+            cfg,
+            slot_key=slot_key,
+            chosen_id=chosen_ck,
+            scheduled_date=sched_date,
+            topic_code=rec_tc,
+            topic_name=rec_tn,
+        )
         _schedule_cloud_sync(cfg)
     return chosen
+
+
+def attach_kho_article_to_slot(
+    cfg: Settings,
+    slot_key: str,
+    topic_code: str,
+    topic_name: str,
+    keyword_zh: str,
+    article: Dict[str, Any],
+    auto_select: bool = True,
+) -> Dict[str, Any]:
+    """Attach any translated article from Kho (any platform) directly into a Xây kênh calendar slot."""
+    _ensure_loaded(cfg)
+    ck = str(article.get("cache_key") or "").strip()
+    if not ck:
+        raise ValueError("Thiếu mã bài viết (cache_key).")
+    plat = str(article.get("platform") or "bilibili").strip().lower()
+    vid = str(article.get("video_id") or ck).strip()
+    sched_date = slot_key.split("_", 1)[0] if "_" in slot_key else ""
+    new_prop: Dict[str, Any] = {
+        "bvid": ck,
+        "cache_key": ck,
+        "video_id": vid,
+        "platform": plat,
+        "url": str(article.get("url") or ""),
+        "author": str(article.get("author") or ""),
+        "views": int(article.get("views") or 0),
+        "duration": str(article.get("duration") or ""),
+        "title_zh": str(article.get("title") or article.get("title_vi") or vid),
+        "title_vi": str(article.get("title_vi") or article.get("title") or vid),
+        "summary_vi": "",
+        "content_md": merge_translation_into_continuous_prose(str(article.get("content_md") or "")),
+        "selected": bool(auto_select),
+        "from_kho": True,
+    }
+    with _LOCK:
+        rec = _MEM_SLOTS.get(slot_key) or {
+            "slot_key": slot_key,
+            "topic_code": topic_code,
+            "topic_name": topic_name,
+            "keyword_zh": keyword_zh,
+            "seen_bvids": [],
+            "proposals": [],
+        }
+        props: List[Dict[str, Any]] = [
+            p for p in (rec.get("proposals") or [])
+            if str(p.get("cache_key") or p.get("bvid") or "") != ck
+        ]
+        if auto_select:
+            for p in props:
+                p["selected"] = False
+        props.insert(0, new_prop)
+        rec["proposals"] = props[:5]
+        rec["topic_code"] = topic_code or str(rec.get("topic_code") or "")
+        rec["topic_name"] = topic_name or str(rec.get("topic_name") or "")
+        rec["updated_at"] = _now_iso(cfg.timezone_offset_hours)
+        _MEM_SLOTS[slot_key] = rec
+        _save_local(cfg, _MEM_SLOTS)
+
+    sync_slot_selection_to_kho(
+        cfg,
+        slot_key=slot_key,
+        chosen_id=ck,
+        scheduled_date=sched_date,
+        topic_code=topic_code,
+        topic_name=topic_name,
+    )
+    _schedule_cloud_sync(cfg)
+    return new_prop
+
+
+def reconcile_proposals_into_kho(cfg: Settings) -> int:
+    """Backfill/reconcile all existing slot proposals into Kho on boot so old Xây kênh articles appear in Kho."""
+    _ensure_loaded(cfg)
+    with _LOCK:
+        snapshot = list(_MEM_SLOTS.items())
+    synced = 0
+    for slot_key, rec in snapshot:
+        if not isinstance(rec, dict):
+            continue
+        sched_date = slot_key.split("_", 1)[0] if "_" in slot_key else ""
+        tc = str(rec.get("topic_code") or "")
+        tn = str(rec.get("topic_name") or "")
+        for p in rec.get("proposals") or []:
+            if not isinstance(p, dict):
+                continue
+            ck = upsert_proposal_into_kho(
+                cfg,
+                p,
+                slot_key=slot_key,
+                scheduled_date=sched_date,
+                topic_code=tc,
+                topic_name=tn,
+                sync_cloud=False,
+            )
+            if ck:
+                synced += 1
+    if synced > 0:
+        _schedule_dedup_cloud_sync(cfg)
+        print(f"[ProposalStore] Reconciled {synced} Xây kênh proposal articles into Kho")
+    return synced
 
 
 def ensure_proposal_docx(cfg: Settings, slot_key: str, bvid: str) -> Path:
@@ -284,10 +411,9 @@ def ensure_proposal_docx(cfg: Settings, slot_key: str, bvid: str) -> Path:
         if existing.exists():
             return existing
 
-    # Rebuild 3-column 11pt Times New Roman .docx cleanly from Cloud-saved text
+    # Rebuild 3-column 11pt Times New Roman .docx cleanly from Cloud-saved text (continuous prose, no summary)
     title_vi = str(prop.get("title_vi") or prop.get("title_zh") or bvid)
-    summary_vi = str(prop.get("summary_vi") or "")
-    content_md = str(prop.get("content_md") or "")
+    content_md = merge_translation_into_continuous_prose(str(prop.get("content_md") or ""))
     if not content_md:
         raise FileNotFoundError("Bài viết chưa có nội dung đầy đủ để xuất .docx.")
 
@@ -308,7 +434,7 @@ def ensure_proposal_docx(cfg: Settings, slot_key: str, bvid: str) -> Path:
         content_md,
         [],
         out_path,
-        platform_name="Bilibili",
-        summary_vi=summary_vi,
+        platform_name=str(prop.get("platform") or "Bilibili").title(),
+        summary_vi="",
     )
     return out_path

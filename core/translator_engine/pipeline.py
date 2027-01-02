@@ -36,6 +36,10 @@ class PipelineOutputs:
     processed_at: str = ""
     summary_vi: str = ""
     content_md: str = ""
+    cache_key: str = ""
+    author: str = ""
+    channel_id: str = ""
+    channel_url: str = ""
 
 
 def run_pipeline(
@@ -247,6 +251,10 @@ def run_pipeline(
             processed_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             summary_vi=summary_vi,
             content_md=final_content_md,
+            cache_key=routed.cache_key,
+            author=meta_author,
+            channel_id=meta_channel_id,
+            channel_url=meta_channel_url,
         )
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)

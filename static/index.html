@@ -4,19 +4,16 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <title>Lai Đặng - Về nhà lập nghiệp</title>
-  <link rel="icon" type="image/png" href="/static/favicon.png?v=18" />
-  <link rel="apple-touch-icon" href="/static/logo.png?v=18" />
+  <link rel="icon" type="image/png" href="/static/favicon.png?v=19" />
+  <link rel="apple-touch-icon" href="/static/logo.png?v=19" />
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <link rel="stylesheet" href="/static/styles.css?v=18" />
+  <link rel="stylesheet" href="/static/styles.css?v=19" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <img class="brand-logo" src="/static/logo.png?v=18" alt="Logo" />
-      <div>
-        <div class="topbar-title">Lai Đặng - Về nhà lập nghiệp</div>
-        <div class="topbar-sub">Xây kênh · Quét kênh · Dịch Video</div>
-      </div>
+      <img class="brand-logo" src="/static/logo.png?v=19" alt="Logo" />
+      <div class="topbar-title">Lai Đặng - Về nhà lập nghiệp</div>
     </div>
     <div class="topbar-badges" id="header-status">
       <span class="badge-header">24/7</span>
@@ -26,57 +23,80 @@
   <main class="container">
     <!-- TAB 1 (MẶC ĐỊNH): XÂY KÊNH (LỊCH QUAY & KHO CHỦ ĐỀ) -->
     <section id="tab-tiktok" class="tab-panel active">
-      <div class="card">
-        <div class="planner-top">
-          <div class="section-head" style="margin-bottom:0;">
-            <div class="icon-tile">
-              <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 2a1 1 0 0 1 1 1v1h8V3a1 1 0 1 1 2 0v1h1a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h1V3a1 1 0 0 1 1-1zm12 8H5v10h14V10z"/></svg>
-            </div>
-            <div>
-              <div class="card-title" id="plan-title">Lịch Quay Tuần</div>
-              <div class="card-sub" id="plan-range">Đang tải...</div>
-            </div>
-          </div>
-          <div class="week-nav">
-            <button id="btn-week-prev" class="btn btn-outline btn-icon" type="button" aria-label="Tuần trước">
-              <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M15.4 5.4 14 4l-8 8 8 8 1.4-1.4L8.8 12l6.6-6.6z"/></svg>
-            </button>
-            <button id="btn-week-now" class="btn btn-outline btn-sm" type="button">Tuần này</button>
-            <button id="btn-week-next" class="btn btn-outline btn-icon" type="button" aria-label="Tuần sau">
-              <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M8.6 18.6 10 20l8-8-8-8-1.4 1.4L15.2 12l-6.6 6.6z"/></svg>
-            </button>
-          </div>
-        </div>
-        <div class="pace-row">
-          <span>Video/ngày:</span>
-          <div class="pace-pills" id="pace-pills">
-            <button class="pill" data-pace="1">1</button>
-            <button class="pill" data-pace="2">2</button>
-            <button class="pill" data-pace="3">3</button>
-            <button class="pill" data-pace="4">4</button>
-            <button class="pill" data-pace="5">5</button>
-          </div>
-        </div>
-        <div style="margin-top:10px;">
-          <button id="btn-prepare-today" class="btn btn-soft-red btn-sm" type="button" style="width:100%;">
-            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>
-            <span>Tạo sẵn 3 bản dịch cho Hôm nay</span>
+      <div class="subtab-row subtab-row-3">
+        <button class="subtab active" type="button" data-subtab="calendar">Lịch tháng</button>
+        <button class="subtab" type="button" data-subtab="monthlist">Cả tháng</button>
+        <button class="subtab" type="button" data-subtab="topics">Kho chủ đề</button>
+      </div>
+
+      <!-- Bare inline Month Header (no card box) -->
+      <div id="month-header-bar" class="month-header-bar">
+        <div class="month-header-title" id="plan-month-title">Đang tải...</div>
+        <div class="week-nav">
+          <button id="btn-month-prev" class="btn btn-outline btn-icon" type="button" aria-label="Tháng trước">
+            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M15.4 5.4 14 4l-8 8 8 8 1.4-1.4L8.8 12l6.6-6.6z"/></svg>
+          </button>
+          <button id="btn-month-now" class="btn btn-outline btn-sm" type="button">Hôm nay</button>
+          <button id="btn-month-next" class="btn btn-outline btn-icon" type="button" aria-label="Tháng sau">
+            <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M8.6 18.6 10 20l8-8-8-8-1.4 1.4L15.2 12l-6.6 6.6z"/></svg>
           </button>
         </div>
       </div>
 
-      <div class="subtab-row">
-        <button class="subtab active" data-subtab="slots">
-          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M4 5h16v2H4V5zm0 6h16v2H4v-2zm0 6h10v2H4v-2z"/></svg>
-          <span>Lịch ngày</span>
-        </button>
-        <button class="subtab" data-subtab="topics">
-          <svg class="ic" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2 2 7l10 5 10-5-10-5zm-8 9.5V16l8 4 8-4v-4.5l-8 4-8-4z"/></svg>
-          <span>Kho chủ đề</span>
-        </button>
+      <!-- VIEW 1: MONTHLY SOLAR + LUNAR CALENDAR -->
+      <div id="tiktok-calendar-wrap">
+        <div class="card cal-card">
+          <div class="cal-grid cal-weekdays">
+            <div>T2</div><div>T3</div><div>T4</div><div>T5</div><div>T6</div>
+            <div class="cal-wknd">T7</div><div class="cal-wknd">CN</div>
+          </div>
+          <div id="cal-cells" class="cal-grid"></div>
+          <div class="cal-legend">
+            <span class="cal-legend-item"><span class="st-dot dot-planned"></span>Kế hoạch</span>
+            <span class="cal-legend-item"><span class="st-dot dot-working"></span>Đang làm</span>
+            <span class="cal-legend-item"><span class="st-dot dot-published"></span>Đã đăng</span>
+          </div>
+        </div>
+
+        <!-- Compact Controls Strip (moved BELOW calendar) -->
+        <div class="card cal-controls-strip">
+          <div class="cal-pace-group">
+            <span class="cal-pace-lbl">Bài/ngày</span>
+            <div class="cal-pace-pills" id="pace-pills">
+              <button class="cal-pace-btn" type="button" data-pace="1">1</button>
+              <button class="cal-pace-btn" type="button" data-pace="2">2</button>
+              <button class="cal-pace-btn" type="button" data-pace="3">3</button>
+              <button class="cal-pace-btn" type="button" data-pace="4">4</button>
+              <button class="cal-pace-btn" type="button" data-pace="5">5</button>
+            </div>
+          </div>
+          <div class="cal-right-group">
+            <label class="cal-north-pill" title="Dịch giọng đời Miền Bắc">
+              <input type="checkbox" id="opt-plan-natural-vn" checked />
+              <span>Giọng Bắc</span>
+            </label>
+            <button id="btn-prepare-today" class="cal-today-btn" type="button" title="Tạo sẵn 3 bản dịch cho Hôm nay">
+              <svg class="ic-xs" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2l2.4 7.2L22 12l-7.6 2.8L12 22l-2.4-7.2L2 12l7.6-2.8L12 2z"/></svg>
+              <span>3 bài nay</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Selected Day Slot Card(s) directly below -->
+        <div id="tiktok-slots-list" class="list-stack"></div>
       </div>
 
-      <div id="tiktok-slots-list" class="list-stack"></div>
+      <!-- VIEW 2: FULL MONTH CONTENT LIST BY STAGE -->
+      <div id="tiktok-monthlist-wrap" class="hidden">
+        <div class="scan-presets" id="month-stage-filters" style="margin-bottom:9px;">
+          <button class="kw-filter-btn active" type="button" data-stage="all">Tất cả</button>
+          <button class="kw-filter-btn" type="button" data-stage="Thức tỉnh">Thức tỉnh</button>
+          <button class="kw-filter-btn" type="button" data-stage="Chuẩn bị">Chuẩn bị</button>
+          <button class="kw-filter-btn" type="button" data-stage="Hành động">Hành động</button>
+          <button class="kw-filter-btn" type="button" data-stage="Phát triển">Phát triển</button>
+        </div>
+        <div id="tiktok-monthlist-body" class="list-stack"></div>
+      </div>
 
       <div id="tiktok-topics-wrap" class="hidden">
         <div class="card" style="padding:10px 12px;">
@@ -257,6 +277,11 @@
           <button class="kw-filter-btn" type="button" data-ch-tab-filter="scanned">Đã quét kênh</button>
           <button class="kw-filter-btn" type="button" data-ch-tab-filter="reported">Có báo cáo</button>
         </div>
+        <div class="scan-presets hidden" id="history-source-bar" style="margin-top:9px;margin-bottom:0;">
+          <button class="kw-filter-btn active" type="button" data-hist-src="">Tất cả</button>
+          <button class="kw-filter-btn" type="button" data-hist-src="xay_kenh">Từ Xây kênh</button>
+          <button class="kw-filter-btn" type="button" data-hist-src="selected">Đã chọn quay</button>
+        </div>
       </div>
       <div id="channels-list" class="list-stack"></div>
       <div id="history-list" class="list-stack hidden"></div>
@@ -302,7 +327,26 @@
     </div>
   </div>
 
+  <!-- Attach Kho Article to Calendar Date Modal -->
+  <div id="attach-modal" class="reader-overlay hidden" style="align-items:center;padding:16px;">
+    <div class="attach-sheet">
+      <div class="reader-head">
+        <div class="reader-head-title">Gắn bài vào Lịch Xây kênh</div>
+        <button id="btn-attach-close" class="reader-close" type="button" aria-label="Đóng">×</button>
+      </div>
+      <div style="padding:14px;">
+        <div id="attach-article-title" class="item-title" style="margin-bottom:10px;font-size:13.5px;"></div>
+        <label style="display:block;font-size:12px;font-weight:700;color:var(--hint);margin-bottom:5px;">Chọn ngày trên lịch</label>
+        <input id="attach-date-input" type="date" style="width:100%;border:1.5px solid var(--border);border-radius:10px;padding:9px 11px;font-size:14px;font-family:inherit;background:#FAFAFA;" />
+        <div class="btn-row" style="margin-top:12px;grid-template-columns:1fr 1fr;">
+          <button id="btn-attach-cancel" class="btn btn-outline btn-sm" type="button">Hủy</button>
+          <button id="btn-attach-confirm" class="btn btn-primary btn-sm" type="button">Gắn vào lịch</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
-  <script src="/static/app.js?v=18"></script>
+  <script src="/static/app.js?v=19"></script>
 </body>
 </html>
