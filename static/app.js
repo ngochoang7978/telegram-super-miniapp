@@ -349,12 +349,15 @@
 
     const force = forceOverride !== null ? forceOverride : document.getElementById("opt-force").checked;
     const sendTg = document.getElementById("opt-send-tg").checked;
+    const naturalEl = document.getElementById("opt-natural-vn");
+    const naturalVn = naturalEl ? naturalEl.checked : true;
 
     haptic("medium");
     const item = {
       localId: `q_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       url,
       force,
+      naturalVn,
       jobId: null,
       status: "submitting",
       progress: "Đang xếp hàng...",
@@ -369,7 +372,7 @@
     try {
       const resp = await api("/api/translate", {
         method: "POST",
-        body: JSON.stringify({ url, force, send_to_telegram: sendTg }),
+        body: JSON.stringify({ url, force, natural_vn: naturalVn, send_to_telegram: sendTg }),
       });
 
       if (resp.status === "duplicate") {

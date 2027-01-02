@@ -351,6 +351,7 @@ class TranslateRequest(BaseModel):
     url: str
     force: bool = False
     clean_vi: bool = False
+    natural_vn: bool = True
     send_to_telegram: bool = True
 
 
@@ -412,12 +413,13 @@ def _run_translate_job(
     clean_vi: bool,
     chat_id: Optional[int],
     status_msg_id: int = 0,
+    natural_vn: bool = True,
 ) -> None:
     cfg = get_settings()
     tg = TelegramAPI(cfg.telegram_bot_token) if (cfg.telegram_bot_token and chat_id) else None
     try:
         _update_job(job_id, status="running", progress="Đang lấy phụ đề / âm thanh & dịch...")
-        out = run_pipeline(raw_url, cfg, force=force, clean_vi=clean_vi)
+        out = run_pipeline(raw_url, cfg, force=force, clean_vi=clean_vi, natural_vn=natural_vn)
 
         if out.skipped_duplicate:
             _update_job(
@@ -1032,7 +1034,7 @@ async def api_translate(
 
     jid = _create_job("translate", raw_url[:80], user_id=user_id, initial_status="queued")
     target_chat = user_id if (req.send_to_telegram and user_id) else None
-    _TRANSLATE_EXECUTOR.submit(_run_translate_job, jid, raw_url, req.force, req.clean_vi, target_chat, 0)
+    _TRANSLATE_EXECUTOR.submit(_run_translate_job, jid, raw_url, req.force, req.clean_vi, target_chat, 0, req.natural_vn)
     return {"status": "queued", "job_id": jid}
 
 

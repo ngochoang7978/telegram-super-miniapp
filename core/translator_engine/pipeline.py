@@ -43,6 +43,7 @@ def run_pipeline(
     settings: Optional[Settings] = None,
     force: bool = False,
     clean_vi: bool = False,
+    natural_vn: bool = True,
 ) -> PipelineOutputs:
     """Route link across Bilibili/Douyin/YouTube/TikTok/Facebook -> dedup filter -> 1 DOCX."""
     cfg = settings or get_settings()
@@ -101,8 +102,10 @@ def run_pipeline(
                 cfg, "bilibili", video_data.channel_id, video_data.author, video_data.channel_url
             )
 
-            print("[2/3] [Bilibili] Dịch đầy đủ 100% + tóm tắt đầu bài + Top 10 bình luận bằng Gemini...")
-            title_vi, summary_vi, translated_md, top_comments = translate_video_with_gemini(video_data, cfg)
+            print("[2/3] [Bilibili] Dịch đầy đủ 100% + Top 10 bình luận bằng Gemini...")
+            title_vi, summary_vi, translated_md, top_comments = translate_video_with_gemini(
+                video_data, cfg, natural_vn=natural_vn
+            )
 
             print("[3/3] Xuất 1 file .docx trọn gói (báo chí 3 cột Times New Roman)...")
             docx_filename = sanitize_docx_filename(
@@ -146,8 +149,10 @@ def run_pipeline(
                 cfg, "douyin", social_data.channel_id, social_data.author, social_data.channel_url
             )
 
-            print("[2/3] [Douyin] Nghe tiếng Trung (Groq Whisper) & dịch đầy đủ 100% + tóm tắt đầu bài...")
-            title_vi, summary_vi, content_md, method_label = process_social_video_content(social_data, cfg, clean_vi=False)
+            print("[2/3] [Douyin] Nghe tiếng Trung (Groq Whisper) & dịch đầy đủ 100%...")
+            title_vi, summary_vi, content_md, method_label = process_social_video_content(
+                social_data, cfg, clean_vi=False, natural_vn=natural_vn
+            )
 
             print("[3/3] Xuất 1 file .docx trọn gói (báo chí 3 cột Times New Roman)...")
             docx_filename = sanitize_docx_filename(
@@ -181,9 +186,9 @@ def run_pipeline(
                 cfg, routed.platform, social_data.channel_id, social_data.author, social_data.channel_url
             )
 
-            print(f"[2/3] [{routed.platform.upper()}] Xử lý nội dung & tóm tắt sơ lược đầu bài...")
+            print(f"[2/3] [{routed.platform.upper()}] Xử lý nội dung liền mạch...")
             title_vi, summary_vi, content_md, method_label = process_social_video_content(
-                social_data, cfg, clean_vi=clean_vi
+                social_data, cfg, clean_vi=clean_vi, natural_vn=natural_vn
             )
 
             print("[3/3] Xuất 1 file .docx trọn gói (báo chí 3 cột Times New Roman)...")

@@ -20,6 +20,7 @@ from .audio_optimizer import (
 )
 from .browser_collector import BilibiliComment, BilibiliVideoData
 from ..config import PROJECT_ROOT, Settings
+from .natural_vn_skill import build_style_instruction
 from .social_collector import SocialVideoData
 
 
@@ -405,6 +406,7 @@ def _repair_missing_blocks(
     video_title: str,
     settings: Settings,
     src_lang: str = "ngoại ngữ",
+    natural_vn: bool = True,
 ) -> str:
     """Detect any skipped block numbers and surgically translate ONLY missing blocks, splicing them in order."""
     if not blocks or len(blocks) < 4:
@@ -421,8 +423,9 @@ def _repair_missing_blocks(
     missing_blocks = [b for b in blocks if b["num"] in set(missing_nums)]
     print(f"      -> Phát hiện thiếu {len(missing_blocks)} đoạn ({missing_nums}) -> dịch bù tự động...")
     repair_prompt = (
-        f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN {len(missing_blocks)} đoạn lời thoại ({src_lang}) bị sót sau sang tiếng Việt tự nhiên đúng ngữ cảnh.\n"
-        "- Mỗi đoạn bắt đầu CHÍNH XÁC bằng `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>` đúng số thứ tự đoạn.\n"
+        f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN {len(missing_blocks)} đoạn lời thoại ({src_lang}) bị sót sau sang tiếng Việt.\n"
+        f"{build_style_instruction(natural_vn)}\n"
+        "- Mỗi đoạn bắt đầu CHÍNH XÁC bằng `### [MM:SS - MM:SS] Đoạn X` đúng số thứ tự đoạn.\n"
         "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG viết lời mở đầu hay kết luận. Không dùng `>`, HTML, LaTeX.\n\n"
         f"Tiêu đề video: {video_title}\n\n{_format_blocks(missing_blocks)}"
     )
@@ -566,8 +569,9 @@ def merge_translation_into_continuous_prose(raw_md: str) -> str:
 def translate_video_with_gemini(
     video_data: BilibiliVideoData,
     settings: Settings,
+    natural_vn: bool = True,
 ) -> Tuple[str, str, str, List[TranslatedComment]]:
-    """Translate full Bilibili video + executive summary + Top 10 comments."""
+    """Translate full Bilibili video + Top 10 comments (with optional Northern spoken anti-AI skill)."""
     if not settings.gemini_api_key:
         raise RuntimeError("Thiếu GEMINI_API_KEY trong file .env.")
 
@@ -595,7 +599,7 @@ def translate_video_with_gemini(
                 cues = groq_res.cues
                 print(f"      -> Groq Whisper chép xong {len(cues)} câu thoại -> chuyển sang dịch chữ siêu tiết kiệm token!")
         if not cues:
-            return _translate_via_gemini_audio(client, video_data, top10, compact_comments, settings)
+            return _translate_via_gemini_audio(client, video_data, top10, compact_comments, settings, natural_vn=natural_vn)
 
     # Case B: Translate timestamped cues with adaptive blocks + smart batching + anti-truncation repair
     blocks = _group_cues_into_blocks(cues, duration_hint_sec=video_data.duration_sec)
@@ -604,15 +608,16 @@ def translate_video_with_gemini(
     if len(batches) > 1:
         print(f"      -> Video dài ({len(blocks)} đoạn): chia {len(batches)} lô 12-15p chạy song song (0 lượt gọi thừa)...")
         title_vi, markdown, translated_comments = _translate_long_bili_batches(
-            client, batches, top10, compact_comments, video_data, settings
+            client, batches, top10, compact_comments, video_data, settings, natural_vn=natural_vn
         )
     else:
         total_blocks = len(blocks)
         prompt = (
-            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN {total_blocks} đoạn lời thoại tiếng Trung sang tiếng Việt tự nhiên liền mạch và dịch Top {len(top10)} bình luận.\n"
+            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN {total_blocks} đoạn lời thoại tiếng Trung sang tiếng Việt liền mạch và dịch Top {len(top10)} bình luận.\n"
+            f"{build_style_instruction(natural_vn)}\n"
             "QUY TẮC BẮT BUỘC:\n"
             f"- Trong ===MARKDOWN===, dịch lần lượt ĐỦ TẤT CẢ từ Đoạn 1 đến Đoạn {total_blocks}. "
-            "Mỗi đoạn bắt đầu bằng `### [MM:SS - MM:SS] Đoạn X`, bên dưới dịch trọn vẹn 100% mọi câu nói, câu chuyện, ví dụ, con số theo văn phong tự nhiên liền mạch nối tiếp nhau. "
+            "Mỗi đoạn bắt đầu bằng `### [MM:SS - MM:SS] Đoạn X`, bên dưới trình bày trọn vẹn 100% mọi câu nói, câu chuyện, ví dụ, con số nối tiếp mạch nói tự nhiên. "
             "TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG rút gọn, KHÔNG bỏ sót đoạn nào.\n"
             f"- {_summary_instruction()}\n"
             "- Trong ===COMMENTS===, dịch tự nhiên từng bình luận đúng mã `[C1]`, `[C2]`...\n\n"
@@ -632,7 +637,7 @@ def translate_video_with_gemini(
             for i, c in enumerate(top10, start=1)
         ]
 
-    markdown = _repair_missing_blocks(client, markdown, blocks, video_data.title, settings, src_lang="tiếng Trung")
+    markdown = _repair_missing_blocks(client, markdown, blocks, video_data.title, settings, src_lang="tiếng Trung", natural_vn=natural_vn)
     markdown = merge_translation_into_continuous_prose(markdown)
     return title_vi, "", markdown, translated_comments
 
@@ -644,9 +649,10 @@ def _translate_long_bili_batches(
     compact_comments: str,
     video_data: BilibiliVideoData,
     settings: Settings,
+    natural_vn: bool = True,
 ) -> Tuple[str, str, List[TranslatedComment]]:
-    """Zero-overhead parallel batches: Batch 0 includes TITLE_VI + COMMENTS; Last batch includes TỔNG KẾT."""
-    last_idx = len(batches) - 1
+    """Zero-overhead parallel batches: Batch 0 includes TITLE_VI + COMMENTS."""
+    style_block = build_style_instruction(natural_vn)
 
     def _run_batch(idx: int) -> Tuple[int, str]:
         grp = batches[idx]
@@ -660,9 +666,10 @@ def _translate_long_bili_batches(
 
         if idx == 0:
             p = (
-                f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} sang tiếng Việt tự nhiên và dịch Top {len(top10)} bình luận.\n"
-                f"- Trong ===MARKDOWN===, dịch đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`.\n"
-                "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết/câu chuyện nào. Chưa viết phần Tổng kết (vì còn các đoạn sau). Không dùng `>`, HTML, LaTeX.\n"
+                f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} sang tiếng Việt và dịch Top {len(top10)} bình luận.\n"
+                f"{style_block}\n"
+                f"- Trong ===MARKDOWN===, dịch đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X`.\n"
+                f"- {_summary_instruction()}\n"
                 "- Trong ===COMMENTS===, dịch tự nhiên từng bình luận đúng mã `[C1]`, `[C2]`...\n\n"
                 "ĐỊNH DẠNG BẮT BUỘC:\n"
                 "===TITLE_VI===\n<Tiêu đề tiếng Việt ngắn gọn thu hút>\n"
@@ -674,20 +681,12 @@ def _translate_long_bili_batches(
             )
             return idx, _generate_with_fallback(client, settings.gemini_model, p)
 
-        if idx == last_idx:
-            p = (
-                f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn cuối từ Đoạn {a} đến Đoạn {b} sang tiếng Việt tự nhiên.\n"
-                f"- Đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`.\n"
-                "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết nào.\n"
-                f"- {_summary_instruction()}\n\n"
-                f"Tiêu đề video: {video_data.title}\n{ctx_line}{_format_blocks(grp)}"
-            )
-            return idx, _generate_with_fallback(client, settings.gemini_model, p)
-
         p = (
-            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} sang tiếng Việt tự nhiên.\n"
-            f"- Đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`.\n"
-            "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết/câu chuyện nào. Không viết lời mở đầu hay kết luận. Không dùng `>`, HTML, LaTeX.\n\n"
+            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} sang tiếng Việt.\n"
+            f"{style_block}\n"
+            f"- Đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X`.\n"
+            "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết/câu chuyện nào. Không viết lời mở đầu hay kết luận.\n"
+            f"- {_summary_instruction()}\n\n"
             f"Tiêu đề video: {video_data.title}\n{ctx_line}{_format_blocks(grp)}"
         )
         return idx, _generate_with_fallback(client, settings.gemini_model, p)
@@ -736,21 +735,23 @@ def _translate_via_gemini_audio(
     top10: List[BilibiliComment],
     compact_comments: str,
     settings: Settings,
+    natural_vn: bool = True,
 ) -> Tuple[str, str, str, List[TranslatedComment]]:
     """Fallback Gemini Audio with ffmpeg silence-trim + 1.25x speed (~35-45% fewer tokens) & parallel chunks for >12m audio."""
     audio_path = Path(video_data.audio_path)
     chunks = prepare_audio_chunks_for_gemini(audio_path, work_dir=audio_path.parent)
     opt_note = "nén im lặng + 1.25x" if chunks[0].compressed else "nguyên bản"
     print(f"      -> Dùng Gemini Audio ({len(chunks)} mảnh, {opt_note})...")
+    style_block = build_style_instruction(natural_vn)
 
-    summary_vi = ""
     if len(chunks) == 1:
         prompt = (
-            "Hãy nghe TOÀN BỘ tệp âm thanh tiếng Trung đính kèm và dịch ĐẦY ĐỦ 100% NGUYÊN VĂN nội dung sang tiếng Việt tự nhiên thành các đoạn văn liền mạch, "
+            "Hãy nghe TOÀN BỘ tệp âm thanh tiếng Trung đính kèm và dịch ĐẦY ĐỦ 100% NGUYÊN VĂN nội dung sang tiếng Việt thành các đoạn văn liền mạch, "
             f"đồng thời dịch Top {len(top10)} bình luận bên dưới.\n"
+            f"{style_block}\n"
             "QUY TẮC BẮT BUỘC:\n"
             "- Trong ===MARKDOWN===, viết thuần các đoạn văn liền mạch từ đầu tới cuối (KHÔNG ghi mốc thời gian, KHÔNG đặt tiêu đề phụ, KHÔNG gạch đầu dòng), "
-            "dịch TRỌN VẸN 100% mọi câu nói, câu chuyện, ví dụ, con số — TUYỆT ĐỐI KHÔNG tóm tắt hay bỏ sót.\n"
+            "giữ TRỌN VẸN 100% mọi câu nói, câu chuyện, ví dụ, con số — TUYỆT ĐỐI KHÔNG tóm tắt hay bỏ sót.\n"
             f"- {_summary_instruction()}\n"
             "- Trong ===COMMENTS===, dịch tự nhiên từng bình luận đúng mã `[C1]`, `[C2]`...\n\n"
             "ĐỊNH DẠNG BẮT BUỘC:\n"
@@ -764,8 +765,6 @@ def _translate_via_gemini_audio(
         raw = _send_audio_part_to_gemini(client, chunks[0], prompt, settings)
         title_vi, _, markdown, c_map = parse_delimited_translation(raw, video_data.title)
     else:
-        last_idx = len(chunks) - 1
-
         def _run_chunk(idx: int) -> Tuple[int, str]:
             ch = chunks[idx]
             window = f"{_fmt_mmss(ch.orig_start_sec)} - {_fmt_mmss(ch.orig_end_sec)}"
@@ -773,6 +772,7 @@ def _translate_via_gemini_audio(
                 p = (
                     f"Hãy nghe TOÀN BỘ tệp âm thanh phần {idx + 1}/{len(chunks)} (khung gốc {window}) và dịch ĐẦY ĐỦ 100% NGUYÊN VĂN tiếng Trung sang tiếng Việt liền mạch, "
                     f"đồng thời dịch Top {len(top10)} bình luận.\n"
+                    f"{style_block}\n"
                     "- Viết thuần đoạn văn liền mạch, KHÔNG ghi mốc thời gian, KHÔNG đặt tiêu đề phụ. Dịch đủ 100%, KHÔNG tóm tắt.\n"
                     f"- {_summary_instruction()}\n\n"
                     "ĐỊNH DẠNG BẮT BUỘC:\n"
@@ -785,6 +785,7 @@ def _translate_via_gemini_audio(
             else:
                 p = (
                     f"Hãy nghe TOÀN BỘ tệp âm thanh phần {idx + 1}/{len(chunks)} (khung gốc {window}) và dịch ĐẦY ĐỦ 100% NGUYÊN VĂN tiếng Trung sang tiếng Việt liền mạch.\n"
+                    f"{style_block}\n"
                     "- Viết thuần đoạn văn liền mạch, KHÔNG ghi mốc thời gian, KHÔNG đặt tiêu đề phụ. Dịch đủ 100%, KHÔNG tóm tắt.\n"
                     f"- {_summary_instruction()}\n\n"
                     f"Tiêu đề gốc: {video_data.title}"
@@ -809,6 +810,7 @@ def process_social_video_content(
     social_data: SocialVideoData,
     settings: Settings,
     clean_vi: bool = False,
+    natural_vn: bool = True,
 ) -> Tuple[str, str, str, str]:
     """Process YouTube/TikTok/Facebook/Douyin -> (title_vi, summary_vi, content_md, method_label)."""
     cues = list(social_data.subtitles or [])
@@ -835,12 +837,44 @@ def process_social_video_content(
             source_tag = f"Groq Whisper ({src_lang})"
             print(f"      -> Groq Whisper nhận diện ngôn ngữ '{src_lang}' ({len(cues)} câu thoại)!")
 
-    # Case 1: Vietnamese content -> skip translation completely, stitch into clean continuous paragraphs (0 Gemini tokens!)
+    # Case 1: Vietnamese content -> if natural_vn=True, polish into Northern spoken anti-AI style; else 0-token raw prose!
     if cues and is_vi and not clean_vi:
         blocks = _group_cues_into_blocks(cues, duration_hint_sec=social_data.duration_sec)
+        if natural_vn and settings.gemini_api_key:
+            client = _create_gemini_client(settings.gemini_api_key)
+            batches = _build_smart_batches(blocks)
+            style_block = build_style_instruction(True)
+            if len(batches) == 1:
+                p = (
+                    f"Viết lại ĐẦY ĐỦ 100% nội dung lời thoại tiếng Việt dưới đây (từ Đoạn 1 đến Đoạn {len(blocks)}) "
+                    "để dọn sạch mùi AI, câu máy móc và chuyển thành văn nói đời thường miền Bắc tự nhiên.\n"
+                    f"{style_block}\n"
+                    "- Giữ ĐỦ 100% ý, ví dụ, câu chuyện, TUYỆT ĐỐI KHÔNG tóm tắt hay bỏ câu nào.\n"
+                    "- Mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X`.\n"
+                    f"- {_summary_instruction()}\n\n"
+                    f"Tiêu đề: {social_data.title}\n\n{_format_blocks(blocks)}"
+                )
+                polished = _generate_with_fallback(client, settings.gemini_model, p)
+            else:
+                def _polish_vi_batch(grp: List[Dict[str, Any]]) -> str:
+                    a, b = grp[0]["num"], grp[-1]["num"]
+                    p = (
+                        f"Viết lại ĐẦY ĐỦ 100% lời thoại tiếng Việt từ Đoạn {a} đến Đoạn {b} sang văn nói đời thường miền Bắc, dọn sạch mùi AI.\n"
+                        f"{style_block}\n"
+                        "- Giữ ĐỦ 100% ý gốc, KHÔNG tóm tắt. Mỗi đoạn dùng `### [MM:SS - MM:SS] Đoạn X`.\n"
+                        f"- {_summary_instruction()}\n\n{_format_blocks(grp)}"
+                    )
+                    return _generate_with_fallback(client, settings.gemini_model, p)
+
+                with ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
+                    polished = "\n\n".join(pool.map(_polish_vi_batch, batches))
+            polished = _repair_missing_blocks(client, polished, blocks, social_data.title, settings, src_lang="tiếng Việt", natural_vn=True)
+            full_md = merge_translation_into_continuous_prose(polished)
+            return social_data.title, "", full_md, f"{source_tag} → Giọng đời Miền Bắc (sạch mùi AI)"
+
         raw_flow = "\n\n".join(b["text"] for b in blocks)
         full_md = merge_translation_into_continuous_prose(raw_flow)
-        return social_data.title, "", full_md, f"{source_tag} — Tiếng Việt liền mạch (0 token)"
+        return social_data.title, "", full_md, f"{source_tag} — Tiếng Việt nguyên bản (0 token)"
 
     if not settings.gemini_api_key:
         raise RuntimeError("Thiếu GEMINI_API_KEY trong file .env.")
@@ -851,10 +885,10 @@ def process_social_video_content(
         if social_data.use_gemini_native_url or (
             social_data.platform.lower() == "youtube" and (not social_data.audio_path or not Path(social_data.audio_path).exists())
         ):
-            return _process_youtube_url_directly_with_gemini(client, social_data, settings)
+            return _process_youtube_url_directly_with_gemini(client, social_data, settings, natural_vn=natural_vn)
         if not social_data.audio_path or not Path(social_data.audio_path).exists():
             raise RuntimeError("Không có phụ đề lẫn âm thanh để trích xuất nội dung.")
-        return _process_social_audio_with_gemini(client, social_data, settings)
+        return _process_social_audio_with_gemini(client, social_data, settings, natural_vn=natural_vn)
 
     blocks = _group_cues_into_blocks(cues, duration_hint_sec=social_data.duration_sec)
 
@@ -887,22 +921,24 @@ def process_social_video_content(
     # Case 4: Foreign cues -> smart single-call (<=20m) or zero-overhead parallel batches (>20m) + anti-truncation repair
     batches = _build_smart_batches(blocks)
     lang_label = src_lang or "ngoại ngữ"
+    style_tag = " (Giọng đời Miền Bắc)" if natural_vn else ""
 
     if len(batches) > 1:
         print(f"      -> Video dài ({len(blocks)} đoạn): chia {len(batches)} lô 12-15p chạy song song...")
-        title_vi, markdown = _translate_long_social_batches(client, batches, social_data, settings, lang_label)
-        method_label = f"{source_tag} → Dịch song song {len(batches)} lô Gemini"
+        title_vi, markdown = _translate_long_social_batches(client, batches, social_data, settings, lang_label, natural_vn=natural_vn)
+        method_label = f"{source_tag} → Dịch song song {len(batches)} lô Gemini{style_tag}"
     else:
         total_b = len(blocks)
         prompt = (
-            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN {total_b} đoạn lời thoại ({lang_label}) dưới đây sang tiếng Việt tự nhiên, liền mạch đúng ngữ cảnh.\n"
+            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN {total_b} đoạn lời thoại ({lang_label}) dưới đây sang tiếng Việt liền mạch.\n"
+            f"{build_style_instruction(natural_vn)}\n"
             "QUY TẮC BẮT BUỘC:\n"
             f"- Trong ===MARKDOWN===, dịch lần lượt ĐỦ TẤT CẢ từ Đoạn 1 đến Đoạn {total_b}. "
-            "Mỗi đoạn bắt đầu bằng `### [MM:SS - MM:SS] Đoạn X`, bên dưới dịch trọn vẹn 100% mọi câu nói, ví dụ, con số, lập luận nối tiếp mạch văn tự nhiên. "
+            "Mỗi đoạn bắt đầu bằng `### [MM:SS - MM:SS] Đoạn X`, bên dưới trình bày trọn vẹn 100% mọi câu nói, ví dụ, con số, lập luận nối tiếp mạch nói tự nhiên. "
             "TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG rút gọn, KHÔNG bỏ sót đoạn nào.\n"
             f"- {_summary_instruction()}\n\n"
             "ĐỊNH DẠNG BẮT BUỘC:\n"
-            "===TITLE_VI===\n<Tiêu đề tiếng Việt chuẩn ngữ cảnh>\n"
+            "===TITLE_VI===\n<Tiêu đề tiếng Việt ngắn gọn đời thường>\n"
             "===MARKDOWN===\n<Toàn văn từ Đoạn 1 đến Đoạn cuối>\n"
             "===END===\n\n"
             f"Nền tảng: {social_data.platform} | Tiêu đề gốc: {social_data.title}\n\n"
@@ -910,9 +946,9 @@ def process_social_video_content(
         )
         raw = _generate_with_fallback(client, settings.gemini_model, prompt)
         title_vi, _, markdown, _ = parse_delimited_translation(raw, social_data.title)
-        method_label = f"{source_tag} → Dịch 1 lượt Gemini"
+        method_label = f"{source_tag} → Dịch 1 lượt Gemini{style_tag}"
 
-    markdown = _repair_missing_blocks(client, markdown, blocks, social_data.title, settings, src_lang=lang_label)
+    markdown = _repair_missing_blocks(client, markdown, blocks, social_data.title, settings, src_lang=lang_label, natural_vn=natural_vn)
     markdown = merge_translation_into_continuous_prose(markdown)
     return title_vi, "", markdown, method_label
 
@@ -923,9 +959,10 @@ def _translate_long_social_batches(
     social_data: SocialVideoData,
     settings: Settings,
     src_lang: str,
+    natural_vn: bool = True,
 ) -> Tuple[str, str]:
-    """Zero-overhead parallel batches for YouTube/TikTok/Facebook: Batch 0 includes TITLE_VI; Last batch includes TỔNG KẾT."""
-    last_idx = len(batches) - 1
+    """Zero-overhead parallel batches for YouTube/TikTok/Facebook."""
+    style_block = build_style_instruction(natural_vn)
 
     def _run_batch(idx: int) -> Tuple[int, str]:
         grp = batches[idx]
@@ -939,31 +976,24 @@ def _translate_long_social_batches(
 
         if idx == 0:
             p = (
-                f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} ({src_lang}) sang tiếng Việt tự nhiên đúng ngữ cảnh.\n"
-                f"- Trong ===MARKDOWN===, dịch đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`.\n"
-                "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết nào. Chưa viết Tổng kết. Không dùng `>`, HTML, LaTeX.\n\n"
+                f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} ({src_lang}) sang tiếng Việt.\n"
+                f"{style_block}\n"
+                f"- Trong ===MARKDOWN===, dịch đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X`.\n"
+                f"- {_summary_instruction()}\n\n"
                 "ĐỊNH DẠNG BẮT BUỘC:\n"
-                "===TITLE_VI===\n<Tiêu đề tiếng Việt chuẩn ngữ cảnh>\n"
+                "===TITLE_VI===\n<Tiêu đề tiếng Việt ngắn gọn đời thường>\n"
                 "===MARKDOWN===\n<Toàn văn từ Đoạn 1 đến hết lô này>\n"
                 "===END===\n\n"
                 f"Nền tảng: {social_data.platform} | Tiêu đề gốc: {social_data.title}\n\n{_format_blocks(grp)}"
             )
             return idx, _generate_with_fallback(client, settings.gemini_model, p)
 
-        if idx == last_idx:
-            p = (
-                f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn cuối từ Đoạn {a} đến Đoạn {b} ({src_lang}) sang tiếng Việt tự nhiên đúng ngữ cảnh.\n"
-                f"- Đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`.\n"
-                "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết nào.\n"
-                f"- {_summary_instruction()}\n\n"
-                f"Tiêu đề gốc: {social_data.title}\n{ctx_line}{_format_blocks(grp)}"
-            )
-            return idx, _generate_with_fallback(client, settings.gemini_model, p)
-
         p = (
-            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} ({src_lang}) sang tiếng Việt tự nhiên đúng ngữ cảnh.\n"
-            f"- Đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X: <Chủ đề ngắn>`.\n"
-            "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết nào. Không viết mở đầu hay kết luận. Không dùng `>`, HTML, LaTeX.\n\n"
+            f"Dịch ĐẦY ĐỦ 100% NGUYÊN VĂN các đoạn từ Đoạn {a} đến Đoạn {b} ({src_lang}) sang tiếng Việt.\n"
+            f"{style_block}\n"
+            f"- Đủ mọi đoạn từ Đoạn {a} đến Đoạn {b}, mỗi đoạn dùng tiêu đề `### [MM:SS - MM:SS] Đoạn X`.\n"
+            "- TUYỆT ĐỐI KHÔNG tóm tắt, KHÔNG bỏ sót chi tiết nào. Không viết mở đầu hay kết luận.\n"
+            f"- {_summary_instruction()}\n\n"
             f"Tiêu đề gốc: {social_data.title}\n{ctx_line}{_format_blocks(grp)}"
         )
         return idx, _generate_with_fallback(client, settings.gemini_model, p)
@@ -995,20 +1025,28 @@ def _process_youtube_url_directly_with_gemini(
     client: genai.Client,
     social_data: SocialVideoData,
     settings: Settings,
+    natural_vn: bool = True,
 ) -> Tuple[str, str, str, str]:
     """Read & translate public YouTube URL directly via Gemini Native URI (0 cookies, 0 downloads, 0 IP blocks)."""
     yt_url = f"https://www.youtube.com/watch?v={social_data.video_id}" if social_data.video_id else social_data.url
     print(f"      -> Gọi Gemini Native YouTube trực tiếp (0 cookies): {yt_url}")
+    style_block = build_style_instruction(natural_vn)
+    vi_rule = (
+        "- Nếu người nói dùng TIẾNG VIỆT: giữ ĐỦ 100% ý nhưng viết lại theo đúng giọng nói đời thường miền Bắc (dọn sạch mùi AI/câu máy móc)."
+        if natural_vn
+        else "- Nếu người nói dùng TIẾNG VIỆT: chép lại ĐẦY ĐỦ 100% NGUYÊN VĂN lời nói tiếng Việt rõ ràng có dấu câu."
+    )
     prompt = (
         "Hãy nghe và xem TOÀN BỘ video YouTube đính kèm từ đầu đến cuối, xử lý theo đúng ngôn ngữ người nói:\n"
-        "- Nếu người nói dùng TIẾNG VIỆT: chép lại ĐẦY ĐỦ 100% NGUYÊN VĂN lời nói tiếng Việt rõ ràng có dấu câu (bỏ qua bước dịch, không thay đổi ý).\n"
-        "- Nếu người nói dùng NGOẠI NGỮ (Anh, Trung, Nhật, Hàn...): dịch ĐẦY ĐỦ 100% NGUYÊN VĂN sang tiếng Việt tự nhiên, sắc sảo, đúng ngữ cảnh.\n"
+        f"{vi_rule}\n"
+        "- Nếu người nói dùng NGOẠI NGỮ (Anh, Trung, Nhật, Hàn...): dịch ĐẦY ĐỦ 100% nội dung sang tiếng Việt.\n"
+        f"{style_block}\n"
         "QUY TẮC TRÌNH BÀY:\n"
         "- Viết thuần các đoạn văn liền mạch từ đầu tới cuối (KHÔNG ghi mốc thời gian, KHÔNG chia Đoạn 1/Đoạn 2, KHÔNG đặt tiêu đề phụ, KHÔNG gạch đầu dòng). "
         "TUYỆT ĐỐI KHÔNG tóm tắt hay bỏ sót phần nào.\n"
         f"- {_summary_instruction()}\n\n"
         "ĐỊNH DẠNG BẮT BUỘC:\n"
-        "===TITLE_VI===\n<Tiêu đề tiếng Việt ngắn gọn chuẩn ngữ cảnh (giữ nguyên nếu tiêu đề gốc đã tiếng Việt)>\n"
+        "===TITLE_VI===\n<Tiêu đề tiếng Việt ngắn gọn (giữ nguyên nếu tiêu đề gốc đã tiếng Việt)>\n"
         "===MARKDOWN===\n<Toàn văn nội dung liền mạch đầy đủ từ đầu đến cuối>\n"
         "===END===\n\n"
         f"Tiêu đề gốc: {social_data.title} | Kênh: {social_data.author or 'YouTube'}"
@@ -1017,25 +1055,34 @@ def _process_youtube_url_directly_with_gemini(
     raw = _generate_with_fallback(client, settings.gemini_model, [yt_part, prompt])
     title_vi, _, markdown, _ = parse_delimited_translation(raw, social_data.title)
     markdown = merge_translation_into_continuous_prose(markdown)
-    return title_vi, "", markdown, "Gemini YouTube Trực Tiếp (0 cookies)"
+    tag = " — Giọng đời Miền Bắc" if natural_vn else ""
+    return title_vi, "", markdown, f"Gemini YouTube Trực Tiếp (0 cookies){tag}"
 
 
 def _process_social_audio_with_gemini(
     client: genai.Client,
     social_data: SocialVideoData,
     settings: Settings,
+    natural_vn: bool = True,
 ) -> Tuple[str, str, str, str]:
     """Fallback Gemini Audio for YouTube/TikTok/Facebook with ffmpeg silence-trim + 1.25x speed & parallel chunks."""
     audio_path = Path(social_data.audio_path)
     chunks = prepare_audio_chunks_for_gemini(audio_path, work_dir=audio_path.parent)
     opt_note = "nén im lặng + 1.25x" if chunks[0].compressed else "nguyên bản"
     print(f"      -> Gọi Gemini Audio ({len(chunks)} mảnh, {opt_note})...")
+    style_block = build_style_instruction(natural_vn)
+    vi_rule = (
+        "- Nếu ngôn ngữ nói là TIẾNG VIỆT: giữ ĐỦ 100% ý nhưng chuyển sang giọng nói đời thường miền Bắc (dọn sạch mùi AI)."
+        if natural_vn
+        else "- Nếu ngôn ngữ nói là TIẾNG VIỆT: chép lại NGUYÊN VĂN 100% lời nói tiếng Việt rõ ràng có dấu câu."
+    )
 
     if len(chunks) == 1:
         prompt = (
             "Hãy nghe TOÀN BỘ tệp âm thanh đính kèm và xử lý theo đúng ngôn ngữ người nói:\n"
-            "- Nếu ngôn ngữ nói là TIẾNG VIỆT: chép lại NGUYÊN VĂN 100% lời nói tiếng Việt rõ ràng có dấu câu (bỏ qua bước dịch, không thay đổi ý).\n"
-            "- Nếu ngôn ngữ nói là NGOẠI NGỮ (Anh, Trung, Nhật, Hàn...): dịch ĐẦY ĐỦ 100% NGUYÊN VĂN sang tiếng Việt tự nhiên đúng ngữ cảnh.\n"
+            f"{vi_rule}\n"
+            "- Nếu ngôn ngữ nói là NGOẠI NGỮ (Anh, Trung, Nhật, Hàn...): dịch ĐẦY ĐỦ 100% nội dung sang tiếng Việt.\n"
+            f"{style_block}\n"
             "QUY TẮC TRÌNH BÀY:\n"
             "- Viết thuần các đoạn văn liền mạch từ đầu tới cuối (KHÔNG ghi mốc thời gian, KHÔNG chia Phần 1/Đoạn 1, KHÔNG đặt tiêu đề phụ). TUYỆT ĐỐI KHÔNG tóm tắt hay bỏ sót câu nào.\n"
             f"- {_summary_instruction()}\n\n"
@@ -1054,7 +1101,9 @@ def _process_social_audio_with_gemini(
         ch = chunks[idx]
         window = f"{_fmt_mmss(ch.orig_start_sec)} - {_fmt_mmss(ch.orig_end_sec)}"
         lang_rule = (
-            "- Nếu tiếng Việt: chép NGUYÊN VĂN 100% có dấu câu. Nếu ngoại ngữ: dịch ĐẦY ĐỦ 100% NGUYÊN VĂN sang tiếng Việt.\n"
+            f"{vi_rule}\n"
+            "- Nếu ngoại ngữ: dịch ĐẦY ĐỦ 100% nội dung sang tiếng Việt.\n"
+            f"{style_block}\n"
             "- Viết thuần đoạn văn liền mạch, KHÔNG ghi mốc thời gian, KHÔNG đặt tiêu đề phụ. KHÔNG tóm tắt.\n"
         )
         if idx == 0:
